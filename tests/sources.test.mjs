@@ -376,6 +376,7 @@ test('زنجیرهٔ data.js: پاکت live-cdn سرور «زنده» شناخت
     py: 5800 + i, pc: 5970 + i, pl: 5980 + i, tvol: 1e9, tval: 1.6e13, tno: 3000,
     provenance: 'tsetmc-cdn', synthetic: false,
   }));
+  const liveBars = JSON.parse(fix('cdn_daily_list.json'));
   const savedFetch = globalThis.fetch;
   globalThis.fetch = async url => {
     const u = String(url);
@@ -386,13 +387,19 @@ test('زنجیرهٔ data.js: پاکت live-cdn سرور «زنده» شناخت
         quality: { instruments: 14, partial: true },
       }) };
     }
-    throw new TypeError('should not be reached');
+    /* پاکت جزئی سرور باید با اسکن CDN مرورگر کامل/ادغام شود، نه دور ریخته شود */
+    if (u.includes('seed-symbols.json')) return { ok: true, status: 200, json: async () => ({ symbols: seed.symbols }) };
+    if (u.includes('cdn.tsetmc.com/api/ClosingPrice')) return { ok: true, status: 200, json: async () => liveBars };
+    if (u.startsWith('/')) return { ok: false, status: 404, text: async () => '' };
+    throw new TypeError('blocked');
   };
   try {
     const snap = await fetchMarketSnapshot();
     assert.equal(snap.kind, 'live-cdn');
     assert.equal(snap.live, true, 'live-cdn باید live باشد');
-    assert.equal(snap.rows.length, 14);
-    assert.equal(snap.asOf, '2026/12/13');
+    assert.ok(snap.rows.length >= 14, `rows=${snap.rows.length}`);
+    const ids = new Set(snap.rows.map(r => String(r.insCode || r.l18)));
+    assert.equal(ids.size, snap.rows.length, 'ادغام نباید ردیف تکراری بسازد');
+    assert.ok(snap.log.some(l => /proxy:ok\(live-cdn/.test(l)), 'پاکت جزئی سرور باید در لاگ باشد');
   } finally { globalThis.fetch = savedFetch; }
 });

@@ -688,7 +688,8 @@ class Handler(SimpleHTTPRequestHandler):
                      f"{urllib.parse.quote(str(seed[0]['i']))}/1" if seed else ""),
             ("cdn", "https://cdn.tsetmc.com/api/Instrument/GetInstrumentInfo/"
                     f"{urllib.parse.quote(str(seed[0]['i']))}" if seed else ""),
-            ("old", "https://old.tsetmc.com/tsev2/data/MarketWatchInit.aspx?h=0&r=0"),
+            # old.tsetmc عمداً این‌جا نیست: از Vercel ۳۰ ثانیه در تایم‌اوت می‌ماند و
+            # دیاگ را از کار می‌انداخت.
             ("bt", "https://bourse-trader.ir/"),
         ]
         out = []

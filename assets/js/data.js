@@ -161,6 +161,7 @@ export async function fetchMarketSnapshot(opts = {}) {
   const log = [];
 
   /* ۱) پروکسی هم‌ریشه (server.py) — داده را سرور از TSETMC/بورس‌تریدر می‌آورد */
+  let serverCdnRows = null;   // پاکتِ جزئی live-cdn سرور → ورودی ادغام با اسکن مرورگر
   try {
     const { data, route } = await fetchSmart('/api/market', { tag: 'proxy' });
     const rows = extractArray(data);
@@ -168,7 +169,14 @@ export async function fetchMarketSnapshot(opts = {}) {
     /* live-cdn = اسکن بذری CDN؛ عمداً «جزئی» است (سهمیهٔ زمانی/شبکه)، پس آستانهٔ
      * ۳۱ ردیفیِ پاکت کامل را ندارد — وگرنه پاسخ معتبرِ سرور دور ریخته می‌شد. */
     const minimumRows = kind === 'live-partial' || kind === 'live-cdn' ? 1 : 31;
-    if (rows.length >= minimumRows && kind !== 'simulated' && !rows.some(r => r?.synthetic === true)) {
+    /* پاکتِ «live-cdn» سرور معمولاً جزئی است (Lambda سهمیهٔ اتصال دارد و در ۶٫۵ ثانیه
+     * فقط چند ده نماد می‌گیرد). برگرداندنِ همان ۳۳ ردیف و بس، جدول را کم‌عمق می‌کند؛
+     * پس به‌جای return فوری، ردیف‌ها را به اسکن CDNِ خودِ مرورگر می‌سپاریم تا با هم
+     * ادغام و کامل شوند (سرور: idx/سرعت، مرورگر: پوشش). */
+    serverCdnRows = kind === 'live-cdn' && rows.length < 120 ? rows : null;
+    if (serverCdnRows) log.push(`proxy:ok(live-cdn:${rows.length}→ادامه در مرورگر)`);
+    if (!serverCdnRows && rows.length >= minimumRows && kind !== 'simulated'
+        && !rows.some(r => r?.synthetic === true)) {
       return {
         rows, source: data.source || 'پروکسی محلی /api/market', kind, route,
         /* live-cdn هم دادهٔ واقعی CDN است؛ نبودنش در این شرط باعث می‌شد داشبورد
@@ -223,6 +231,7 @@ export async function fetchMarketSnapshot(opts = {}) {
    *       اول پر می‌شود و اگر سهمیهٔ ابریِ Vercel (اشتراک IP) کند شد، هرچه جمع شده نمایش
    *       داده می‌شود؛ بقیه در تازه‌سازی بعدی/کش نشست کامل می‌شود. */
   const seedScanRows = [];
+  const seedServerRows = serverCdnRows ? serverCdnRows.slice() : [];
   try {
     const seedRes = await fetch('data/seed-symbols.json')
       .then(r => (r.ok ? r.json() : null));
@@ -243,11 +252,17 @@ export async function fetchMarketSnapshot(opts = {}) {
         },
       });
       seedScanRows.push(...scan.rows);
+      /* ادغام با ردیف‌هایی که سرور پیش از این داده بود: کلید = شناسهٔ رسمی */
+      if (seedServerRows.length) {
+        const seen = new Set(seedScanRows.map(r => String(r.insCode || r.l18)));
+        const extra = seedServerRows.filter(r => !seen.has(String(r.insCode || r.l18)));
+        if (extra.length) { seedScanRows.push(...extra); log.push(`cdn-seed:+${extra.length} از سرور`); }
+      }
       if (scan.rows.length >= 30) {
-        writeSeedCache(scan.rows, scan.asOf);
+        writeSeedCache(seedScanRows, scan.asOf);
         return {
-          rows: scan.rows,
-          source: `CDN رسمی TSETMC (اسکن بذری ${scan.ok} نماد${scan.overBudget ? ' · ادامه در تازه‌سازی' : ''})`,
+          rows: seedScanRows,
+          source: `CDN رسمی TSETMC (اسکن بذری ${seedScanRows.length} نماد${scan.overBudget ? ' · ادامه در تازه‌سازی' : ''})`,
           kind: 'live-cdn', live: true, route: 'cdn.tsetmc.com مستقیم', log,
           asOf: scan.asOf, indices: null,
           marketState: null, overview: null,
