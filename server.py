@@ -721,6 +721,27 @@ class Handler(SimpleHTTPRequestHandler):
                     "ok": sum(1 for x in fan if x["ok"]), "detail": fan,
                     "inflight": "max_workers=" + str(len(seed))})
         # اسکن واقعی با بودجهٔ کوتاه — همان چیزی که provider اجرا می‌کند
+        # ۱) مقایسهٔ مسیرهای خواندن همان endpoint: TL (با Referer/Language) vs server (ساده)
+        cmp_out = []
+        if seed:
+            code = str(seed[0]["i"])
+            for label, fn in (
+                ("tl_cdn_daily_history", lambda: len(TL.cdn_daily_history(code, 1, 10.0))),
+                ("tl_cdn_last_daily", lambda: 1 if TL.cdn_last_daily(code, 10.0) else 0),
+                ("sr_simple_http_get", lambda: len(http_get(
+                    f"{TSETMC_CDN}ClosingPrice/GetClosingPriceDailyList/"
+                    f"{urllib.parse.quote(code)}/1"))),
+            ):
+                t = time.time()
+                try:
+                    n = fn()
+                    cmp_out.append({"path": label, "ok": True, "n": n,
+                                    "ms": int((time.time() - t) * 1000)})
+                except Exception as e:  # noqa: BLE001
+                    cmp_out.append({"path": label, "ok": False,
+                                    "ms": int((time.time() - t) * 1000),
+                                    "err": f"{type(e).__name__}: {str(e)[:80].encode('ascii', 'replace').decode()}"})
+        # ۲) اسکن واقعی با بودجهٔ کوتاه — همان چیزی که provider اجرا می‌کند
         t0 = time.time()
         try:
             scan = TL.cdn_seed_scan(limit=int(os.environ.get("TR_DIAG_LIMIT", "40")),
@@ -730,7 +751,7 @@ class Handler(SimpleHTTPRequestHandler):
             scan_summary["wallMs"] = int((time.time() - t0) * 1000)
         except Exception as e:  # noqa: BLE001
             scan_summary = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
-        return self._json(200, {"diag": out, "scan": scan_summary,
+        return self._json(200, {"diag": out, "cmp": cmp_out, "scan": scan_summary,
                                 "ua": UA.get("User-Agent", "")[:40],
                                 "env": sorted(k for k in os.environ if k.startswith("TR_"))})
 
