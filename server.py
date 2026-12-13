@@ -554,6 +554,8 @@ class Handler(SimpleHTTPRequestHandler):
             return self._api_overview()
         if path == "/api/sources":
             return self._api_sources()
+        if path == "/api/diag":
+            return self._api_diag()
         if path == "/api/health":
             return self._json(200, {"ok": True, "upstream": not getattr(self.server, "no_upstream", False),
                                     "key_configured": bool(os.environ.get("BRS_API_KEY")),
@@ -670,6 +672,56 @@ class Handler(SimpleHTTPRequestHandler):
                                 "ms": int((time.time() - t0) * 1000)})
             return out
         return self._json(200, {"providers": cached("sources", 300, probe)})
+
+    def _api_diag(self):
+        """تشخیص میدانی: کدام میزبان از این Lambda در دسترس است و هر درخواست چقدر طول می‌کشد."""
+        if getattr(self.server, "no_upstream", False):
+            return self._json(503, {"error": "upstream disabled"})
+        seed = []
+        try:
+            seed = (json.loads((ROOT / "data" / "seed-symbols.json").read_text(encoding="utf-8"))
+                    .get("symbols") or [])[:6]
+        except Exception:  # noqa: BLE001
+            pass
+        targets: list[tuple[str, str]] = [
+            ("seed", "https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceDailyList/"
+                     f"{urllib.parse.quote(str(seed[0]['i']))}/1" if seed else ""),
+            ("cdn", "https://cdn.tsetmc.com/api/Instrument/GetInstrumentInfo/"
+                    f"{urllib.parse.quote(str(seed[0]['i']))}" if seed else ""),
+            ("old", "https://old.tsetmc.com/tsev2/data/MarketWatchInit.aspx?h=0&r=0"),
+            ("bt", "https://bourse-trader.ir/"),
+        ]
+        out = []
+        for name, url in targets:
+            if not url:
+                continue
+            t0 = time.time()
+            try:
+                body = http_get(url)
+                out.append({"target": name, "ok": True, "ms": int((time.time() - t0) * 1000),
+                            "bytes": len(body), "head": body[:80]})
+            except Exception as e:  # noqa: BLE001
+                out.append({"target": name, "ok": False, "ms": int((time.time() - t0) * 1000),
+                            "error": f"{type(e).__name__}: {str(e)[:120]}"})
+        # چند درخواست موازی CDN برای سنجش نرخ هم‌زمانی
+        import concurrent.futures as cf
+        def one(sym):
+            t = time.time()
+            try:
+                http_get("https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceDailyList/"
+                         f"{urllib.parse.quote(str(sym['i']))}/1")
+                return {"l18": sym.get("s"), "ok": True, "ms": int((time.time() - t) * 1000)}
+            except Exception as e:  # noqa: BLE001
+                return {"l18": sym.get("s"), "ok": False, "ms": int((time.time() - t) * 1000),
+                        "error": f"{type(e).__name__}: {str(e)[:80]}"}
+        t0 = time.time()
+        with cf.ThreadPoolExecutor(max_workers=max(1, len(seed))) as pool:
+            fan = list(pool.map(one, seed))
+        out.append({"target": "fanout", "n": len(seed), "ms": int((time.time() - t0) * 1000),
+                    "ok": sum(1 for x in fan if x["ok"]), "detail": fan,
+                    "inflight": "max_workers=" + str(len(seed))})
+        return self._json(200, {"diag": out, "ua": UA.get("User-Agent", "")[:40],
+                                "env": sorted(k for k in os.environ if k.startswith("TR_"))})
 
 
 def lan_ips() -> list[str]:
