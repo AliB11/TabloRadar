@@ -6,7 +6,7 @@
   "private": true,
   "scripts": {
     "test": "node --test --test-force-exit tests/*.test.mjs",
-    "test:py": "python3 tests/server_sources_test.py && python3 tests/tsetmc_cdn_test.py && python3 tests/tablokhani_source_test.py",
+    "test:py": "python3 tests/server_sources_test.py && python3 tests/server_cdn_provider_test.py && python3 tests/tsetmc_cdn_test.py && python3 tests/tablokhani_source_test.py",
     "test:all": "npm test && npm run test:py",
     "serve": "python3 server.py",
     "snapshot": "python3 tools/make_offline_snapshot.py",
@@ -22,6 +22,8 @@
     "live-snapshot": "python3 tools/fetch_live_snapshot.py",
     "check": "node --check assets/js/tse.js && node --check assets/js/indicators.js && node --check assets/js/engine.js && node --check assets/js/sources.js && node --check assets/js/cdn.js && node --check assets/js/data.js && node --check assets/js/ui.js && node --check assets/js/scorecard.js && node --check assets/js/alerts.js && node --check assets/js/events.js && node --check assets/js/compare.js && node --check assets/js/app.js"
   },
-  "engines": { "node": ">=18.0.0" },
+  "engines": {
+    "node": ">=18.0.0"
+  },
   "license": "MIT"
 }

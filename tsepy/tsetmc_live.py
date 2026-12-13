@@ -499,3 +499,142 @@ def market_snapshot(history_codes: Iterable[str] = (), history_days: int = 260,
         "market_state": mw["market_state"],
         "instruments": rows,
     }
+
+
+# ─────────────────────────── سنگر CDN (بدون old.tsetmc.com) ───────────────────────────
+
+SEED_FILE = "data/seed-symbols.json"
+
+#: flow (شناسهٔ رسمی بازار) → بازار/تابلو — همان نگاشت FLOW_MARKET
+_FLOW_TO_MARKET = {
+    "بورس": ("بورس", "بازار اول"),
+    "فرابورس": ("فرابورس", "بازار اول"),
+    "پایه": ("پایه", "زرد"),
+    "بورس کالا": ("بورس کالا", "—"),
+    "بورس انرژی": ("بورس انرژی", "—"),
+    "مشتقه": ("مشتقه", "—"),
+}
+
+
+def cdn_last_daily(ins_code: str, timeout: float = TIMEOUT) -> dict:
+    """آخرین سطر معامله‌شدهٔ یک نماد از CDN (همان endpoint اسکن بذری مرورگر).
+
+    فقط با دادهٔ کامل برمی‌گردد (OHLC/حجم/ارزش مثبت)؛ روزهای توقف ساخته نمی‌شوند.
+    """
+    body = http_get(
+        f"{CDN}ClosingPrice/GetClosingPriceDailyList/{urllib.parse.quote(str(ins_code))}/1",
+        timeout, referer="https://cdn.tsetmc.com/")
+    js = json.loads(body)
+    rows = js.get("closingPriceDaily") if isinstance(js, dict) else None
+    for r in rows or []:
+        d, o, h, l, c = (to_num(r.get(k)) for k in
+                         ("dEven", "priceFirst", "priceMax", "priceMin", "pClosing"))
+        v, val, tno = (to_num(r.get(k)) for k in ("qTotTran5J", "qTotCap", "zTotTran"))
+        if not all(x == x and x > 0 for x in (d, o, h, l, c, v, val, tno)):
+            continue
+        return {"d": d, "o": o, "h": h, "l": l, "c": c, "v": v, "val": val,
+                "tno": tno, "last": to_num(r.get("pDrCotVal")),
+                "py": to_num(r.get("priceYesterday"))}
+    raise ValueError(f"CDN سطر معامله‌شده ندارد ({ins_code})")
+
+
+def seed_row_to_instrument(seed: dict, bar: dict) -> dict:
+    """سطر بذری + کندل CDN → رکورد خام سازگار با موتور (همان قرارداد assets/js/cdn.js)."""
+    ins = str(seed.get("i") or "")
+    market, board = _FLOW_TO_MARKET.get(str(seed.get("m") or ""), ("نامشخص", "—"))
+    pl = to_num(bar.get("last"))
+    out: dict[str, Any] = {
+        "insCode": ins,
+        "l18": seed.get("s"), "l30": seed.get("n") or seed.get("s"),
+        "cs": seed.get("g") or None,
+        "flowTitle": f"بازار {market}" if market in ("بورس", "فرابورس") else market,
+        "cgrValCotTitle": seed.get("b") or board,
+        "market": market, "board": board,
+        "py": to_num(bar.get("py")), "pc": to_num(bar.get("c")),
+        "pl": pl if pl == pl and pl > 0 else to_num(bar.get("c")),
+        "pf": to_num(bar.get("o")), "pmin": to_num(bar.get("l")), "pmax": to_num(bar.get("h")),
+        "tvol": to_num(bar.get("v")), "tval": to_num(bar.get("val")), "tno": to_num(bar.get("tno")),
+        "lastSession": str(int(bar.get("d"))).replace(".0", "") if bar.get("d") == bar.get("d") else "",
+        "provenance": "tsetmc-cdn", "synthetic": False,
+    }
+    return {k: v for k, v in out.items() if v is not None and v == v}
+
+
+def cdn_seed_scan(seed_path: Any = None, limit: int = 500, concurrency: int = 8,
+                  timeout: float = 12.0, budget: float = 0.0) -> dict:
+    """اسکن بذری CDN برای محیطی که `old.tsetmc.com` در دسترس نیست (Vercel خارج ایران).
+
+    نقشهٔ نماد↔شناسه از `data/seed-symbols.json` (نقشهٔ رسمی TSETMC) خوانده می‌شود؛ هیچ
+    شناسه‌ای حدس زده نمی‌شود. قیمت/حجم/ارزش هر نماد از CDN رسمی — ۱۰۰٪ واقعی، پوشش جزئی.
+    """
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from pathlib import Path
+    import time as _time
+
+    root = Path(__file__).resolve().parents[1]
+    path = Path(seed_path) if seed_path else (root / SEED_FILE)
+    seed = json.loads(path.read_text(encoding="utf-8"))
+    symbols = (seed.get("symbols") or [])[:limit]
+    if len(symbols) < 50:
+        raise RuntimeError(f"فایل بذری کوتاه است ({len(symbols)} نماد)")
+
+    rows: list[dict] = []
+    failed = 0
+    last_session = ""
+    over_budget = False
+
+    def work(sym: dict) -> dict | None:
+        try:
+            bar = cdn_last_daily(str(sym.get("i")), timeout)
+            return seed_row_to_instrument(sym, bar)
+        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError,
+                TimeoutError, json.JSONDecodeError):
+            return None
+
+    deadline = (_time.monotonic() + budget) if budget and budget > 0 else None
+    pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
+    try:
+        it = iter(symbols)
+        pending = set()
+        # پنجرهٔ لغزان: هم‌زمانی محدود، ولی به‌محض پایان بودجه هرچه رسیده برمی‌گردد.
+        for _ in range(max(1, concurrency)):
+            nxt = next(it, None)
+            if nxt is None:
+                break
+            pending.add(pool.submit(work, nxt))
+        while pending:
+            remaining = None
+            if deadline is not None:
+                remaining = deadline - _time.monotonic()
+                if remaining <= 0:
+                    over_budget = True
+                    break
+            done, pending = wait(pending, timeout=min(remaining, 5.0) if remaining else 5.0,
+                                 return_when=FIRST_COMPLETED)
+            if deadline is not None and not done and not pending:
+                break
+            for fut in done:
+                row = fut.result()
+                if not row:
+                    failed += 1
+                else:
+                    rows.append(row)
+                    ls = str(row.get("lastSession") or "")
+                    if ls > last_session:
+                        last_session = ls
+                nxt = next(it, None)
+                if nxt is not None and (deadline is None or _time.monotonic() < deadline):
+                    pending.add(pool.submit(work, nxt))
+                elif nxt is not None:
+                    over_budget = True
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    as_of = ""
+    if len(last_session) == 8:
+        as_of = f"{last_session[:4]}/{last_session[4:6]}/{last_session[6:]}"
+    return {
+        "rows": rows, "ok": len(rows), "failed": failed,
+        "lastSession": last_session, "as_of": as_of,
+        "overBudget": over_budget, "scanned": len(rows) + failed,
+    }

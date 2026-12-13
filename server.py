@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -218,9 +219,51 @@ def source_snapshot() -> dict:
     }
 
 
+MIN_CDN_ROWS = 12
+
+
+def source_cdn_seed() -> dict:
+    """سنگر CDN رسمی: نقشهٔ بذری نماد↔شناسه + قیمت/حجم/ارزش هر نماد از cdn.tsetmc.com.
+
+    چرا لازم است: در محیط میزبانی خارج ایران (Vercel) سرویس قدیمی
+    `old.tsetmc.com/tsev2/data/MarketWatchInit.aspx` پاسخ نمی‌دهد؛ قبلاً کل زنجیره
+    به اسنپ‌شاتِ شبیه‌سازی‌شده می‌رسید که fail-closed رد می‌شد و داشبورد «هیچ منبعی
+    پاسخ نداد» می‌ماند. CDN رسمی از همان محیط در دسترس است و همین اسکن را مرورگر
+    هم انجام می‌دهد (assets/js/cdn.js) — این‌جا همان قرارداد سمت سرور اجرا می‌شود.
+    """
+    limit = int(os.environ.get("TR_CDN_SEED_LIMIT", "320"))
+    conc = int(os.environ.get("TR_CDN_SEED_CONC", "8"))
+    # بودجهٔ ۶٫۵ ثانیه: مرورگر فقط ۹ ثانیه روی /api/market صبر می‌کند؛ اسکن سرور باید
+    # همیشه پیش از آن برگردد (وگرنه عملاً «هیچ منبعی» دیده می‌شد).
+    budget = float(os.environ.get("TR_CDN_SEED_BUDGET", "6.5"))
+    scan = cached("market:cdn-seed", 60,
+                  lambda: TL.cdn_seed_scan(limit=limit, concurrency=conc, timeout=min(8.0, budget),
+                                           budget=budget))
+    rows = scan["rows"]
+    if len(rows) < MIN_CDN_ROWS:
+        raise RuntimeError(
+            f"اسکن بذری CDN فقط {len(rows)} نماد داد (اسکن‌شده: {scan.get('scanned', 0)})")
+    return {
+        "kind": "live-cdn",
+        "source": f"CDN رسمی TSETMC (اسکن بذری سرور: {scan['ok']} نماد"
+                  f"{' · سقف زمان' if scan.get('overBudget') else ''})",
+        "as_of": scan["as_of"],
+        "instruments": rows,
+        "indices": {},
+        "market_state": {},
+        "quality": {"instruments": len(rows), "failed": scan["failed"],
+                    "partial": True, "provider": "tsetmc-cdn",
+                    "over_budget": bool(scan.get("overBudget")),
+                    "last_session": scan["lastSession"]},
+    }
+
+
 PROVIDERS = (
     ("brsapi", source_brsapi),
     ("tsetmc", source_tsetmc),
+    # CDN پیش از منابع HTML/پروکسی: از هر میزبانی در دسترس است و کامل‌ترین دنبالهٔ
+    # میدانی (قیمت/آخرین/دیروز/حجم/ارزش) را با شناسهٔ رسمی می‌دهد.
+    ("tsetmc-cdn", source_cdn_seed),
     ("bourse-trader", source_bourse_trader),
     ("tablokhani", source_tablokhani),
     ("snapshot", source_snapshot),
@@ -233,18 +276,68 @@ _MARKET_FAIL: dict[str, object] = {"t": 0.0, "err": ""}
 MARKET_FAIL_TTL = 20.0
 
 
+def _run_provider(name: str, fn) -> tuple[str, dict | None, str]:
+    """اجرای یک منبع و برگرداندن (نام، پاکت یا None، پیام خطا)."""
+    try:
+        env = fn() if name == "snapshot" else cached(
+            f"market:{name}", 45 if name != "bourse-trader" else 180, fn)
+        if env.get("kind") == "simulated" or any(r.get("synthetic") for r in env.get("instruments", [])):
+            return name, None, "rejected-simulated"
+        return name, env, ""
+    except Exception as e:  # noqa: BLE001
+        return name, None, str(e)[:80]
+
+
 def market_envelope() -> tuple[dict, list[str]]:
-    """اولین منبع واقعی موفق؛ دادهٔ شبیه‌سازی‌شده هرگز از API بازار عبور نمی‌کند."""
+    """اولین منبع واقعی موفق؛ دادهٔ شبیه‌سازی‌شده هرگز از API بازار عبور نمی‌کند.
+
+    دو دسته‌اند: «در دسترس از هر میزبانی» (cdn-seed / brsapi / snapshot) و «وابسته به
+    شبکهٔ ایران» (tsetmc / bourse-trader / tablokhani). دستهٔ اول به‌موازات شروع می‌شود،
+    پس میزبانِ دوردستی که به old.tsetmc دسترسی ندارد دیگر ۱۵ ثانیه منتظرِ تایم‌اوت آن
+    نمی‌ماند و پاسخِ CDN در همان بودجهٔ زمانی ۹ ثانیه‌ای مرورگر می‌رسد.
+
+    ترتیبِ ترجیح همان PROVIDERS است (کیفیت داده: brsapi > tsetmc > cdn > ...).
+    """
     now = time.time()
     with _lock:
         cached_err = str(_MARKET_FAIL.get("err") or "")
         if cached_err and now - float(_MARKET_FAIL.get("t") or 0) < MARKET_FAIL_TTL:
             raise RuntimeError(cached_err)
-    log: list[str] = []
-    for name, fn in PROVIDERS:
+
+    order = {name: i for i, (name, _) in enumerate(PROVIDERS)}
+    reachable = ("brsapi", "tsetmc-cdn", "snapshot")
+    fast = [(n, f) for n, f in PROVIDERS if n in reachable]
+    slow = [(n, f) for n, f in PROVIDERS if n not in reachable]
+
+    results: dict[str, dict] = {}
+    errors: dict[str, str] = {}
+    pool = ThreadPoolExecutor(max_workers=max(1, len(fast)))
+    futures = {pool.submit(_run_provider, n, f): n for n, f in fast}
+    try:
+        for fut in as_completed(futures):
+            name, env, err = fut.result()
+            if env:
+                results[name] = env
+            else:
+                errors[name] = err
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    def first_ok():
+        for name in sorted(results, key=lambda n: order.get(n, 99)):
+            return name, results[name]
+        return None, None
+
+    name, env = first_ok()
+    if env:
+        with _lock:
+            _MARKET_FAIL["err"] = ""
+        return env, [f"{name}:ok"] + [f"{k}:{v}" for k, v in errors.items()]
+
+    log = [f"{k}:{v}" for k, v in errors.items()]
+    for name, fn in slow:
         try:
-            env = fn() if name == "snapshot" else cached(
-                f"market:{name}", 45 if name != "bourse-trader" else 180, fn)
+            env = cached(f"market:{name}", 180 if name == "bourse-trader" else 45, fn)
             if env.get("kind") == "simulated" or any(r.get("synthetic") for r in env.get("instruments", [])):
                 log.append(f"{name}:rejected-simulated")
                 continue
@@ -253,6 +346,7 @@ def market_envelope() -> tuple[dict, list[str]]:
             return env, log + [f"{name}:ok"]
         except Exception as e:  # noqa: BLE001
             log.append(f"{name}:{str(e)[:80]}")
+
     err = "هیچ منبع واقعی در دسترس نیست | " + " | ".join(log)
     with _lock:
         _MARKET_FAIL["t"] = time.time()
