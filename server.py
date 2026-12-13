@@ -554,8 +554,6 @@ class Handler(SimpleHTTPRequestHandler):
             return self._api_overview()
         if path == "/api/sources":
             return self._api_sources()
-        if path == "/api/diag":
-            return self._api_diag()
         if path == "/api/health":
             return self._json(200, {"ok": True, "upstream": not getattr(self.server, "no_upstream", False),
                                     "key_configured": bool(os.environ.get("BRS_API_KEY")),
@@ -672,89 +670,6 @@ class Handler(SimpleHTTPRequestHandler):
                                 "ms": int((time.time() - t0) * 1000)})
             return out
         return self._json(200, {"providers": cached("sources", 300, probe)})
-
-    def _api_diag(self):
-        """تشخیص میدانی: کدام میزبان از این Lambda در دسترس است و هر درخواست چقدر طول می‌کشد."""
-        if getattr(self.server, "no_upstream", False):
-            return self._json(503, {"error": "upstream disabled"})
-        seed = []
-        try:
-            seed = (json.loads((ROOT / "data" / "seed-symbols.json").read_text(encoding="utf-8"))
-                    .get("symbols") or [])[:6]
-        except Exception:  # noqa: BLE001
-            pass
-        targets: list[tuple[str, str]] = [
-            ("seed", "https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceDailyList/"
-                     f"{urllib.parse.quote(str(seed[0]['i']))}/1" if seed else ""),
-            ("cdn", "https://cdn.tsetmc.com/api/Instrument/GetInstrumentInfo/"
-                    f"{urllib.parse.quote(str(seed[0]['i']))}" if seed else ""),
-            # old.tsetmc عمداً این‌جا نیست: از Vercel ۳۰ ثانیه در تایم‌اوت می‌ماند و
-            # دیاگ را از کار می‌انداخت.
-            ("bt", "https://bourse-trader.ir/"),
-        ]
-        out = []
-        for name, url in targets:
-            if not url:
-                continue
-            t0 = time.time()
-            try:
-                body = http_get(url)
-                out.append({"target": name, "ok": True, "ms": int((time.time() - t0) * 1000),
-                            "bytes": len(body), "head": body[:60].encode("ascii", "replace").decode()})
-            except Exception as e:  # noqa: BLE001
-                out.append({"target": name, "ok": False, "ms": int((time.time() - t0) * 1000),
-                            "error": f"{type(e).__name__}: {str(e)[:100].encode('ascii', 'replace').decode()}"})
-        # چند درخواست موازی CDN برای سنجش نرخ هم‌زمانی
-        import concurrent.futures as cf
-        def one(sym):
-            t = time.time()
-            try:
-                http_get("https://cdn.tsetmc.com/api/ClosingPrice/GetClosingPriceDailyList/"
-                         f"{urllib.parse.quote(str(sym['i']))}/1")
-                return {"l18": sym.get("s"), "ok": True, "ms": int((time.time() - t) * 1000)}
-            except Exception as e:  # noqa: BLE001
-                return {"l18": sym.get("s"), "ok": False, "ms": int((time.time() - t) * 1000),
-                        "error": f"{type(e).__name__}: {str(e)[:80]}"}
-        t0 = time.time()
-        with cf.ThreadPoolExecutor(max_workers=max(1, len(seed))) as pool:
-            fan = list(pool.map(one, seed))
-        out.append({"target": "fanout", "n": len(seed), "ms": int((time.time() - t0) * 1000),
-                    "ok": sum(1 for x in fan if x["ok"]), "detail": fan,
-                    "inflight": "max_workers=" + str(len(seed))})
-        # اسکن واقعی با بودجهٔ کوتاه — همان چیزی که provider اجرا می‌کند
-        # ۱) مقایسهٔ مسیرهای خواندن همان endpoint: TL (با Referer/Language) vs server (ساده)
-        cmp_out = []
-        if seed:
-            code = str(seed[0]["i"])
-            for label, fn in (
-                ("tl_cdn_daily_history", lambda: len(TL.cdn_daily_history(code, 1, 10.0))),
-                ("tl_cdn_last_daily", lambda: 1 if TL.cdn_last_daily(code, 10.0) else 0),
-                ("sr_simple_http_get", lambda: len(http_get(
-                    f"{TSETMC_CDN}ClosingPrice/GetClosingPriceDailyList/"
-                    f"{urllib.parse.quote(code)}/1"))),
-            ):
-                t = time.time()
-                try:
-                    n = fn()
-                    cmp_out.append({"path": label, "ok": True, "n": n,
-                                    "ms": int((time.time() - t) * 1000)})
-                except Exception as e:  # noqa: BLE001
-                    cmp_out.append({"path": label, "ok": False,
-                                    "ms": int((time.time() - t) * 1000),
-                                    "err": f"{type(e).__name__}: {str(e)[:80].encode('ascii', 'replace').decode()}"})
-        # ۲) اسکن واقعی با بودجهٔ کوتاه — همان چیزی که provider اجرا می‌کند
-        t0 = time.time()
-        try:
-            scan = TL.cdn_seed_scan(limit=int(os.environ.get("TR_DIAG_LIMIT", "40")),
-                                    concurrency=8, timeout=4.0, budget=5.0, workers=40)
-            scan_summary = {k: scan[k] for k in ("ok", "failed", "attempted", "scanned",
-                                                 "overBudget", "aggressive", "errors", "elapsedMs")}
-            scan_summary["wallMs"] = int((time.time() - t0) * 1000)
-        except Exception as e:  # noqa: BLE001
-            scan_summary = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
-        return self._json(200, {"diag": out, "cmp": cmp_out, "scan": scan_summary,
-                                "ua": UA.get("User-Agent", "")[:40],
-                                "env": sorted(k for k in os.environ if k.startswith("TR_"))})
 
 
 def lan_ips() -> list[str]:

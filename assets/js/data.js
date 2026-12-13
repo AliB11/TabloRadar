@@ -1,11 +1,15 @@
 /**
  * data.js — لایه داده تابلورادار
  *
- * زنجیره منبع (از مطمئن‌ترین در دسترس‌ترین):
- *   ۱) پروکسی هم‌ریشه  /api/market       → سرور `server.py` (TSETMC → بورس‌تریدر → اسنپ‌شات)
- *   ۲) BrsApi فقط از پروکسی امن سرور → `Api.BrsApi.ir/Tsetmc/AllSymbols.php`
- *   ۳) سرویس رسمی TSETMC (بدون کلید)      → `old.tsetmc.com/tsev2/data/MarketWatchInit.aspx`
- *      + `ClientTypeAll.aspx` برای حقیقی/حقوقی (قالب رسمی؛ پارسر در `sources.js`)
+ * زنجیره منبع، به ترتیبی که در کد اجرا می‌شود:
+ *   ۱) پروکسی هم‌ریشه `/api/market` → سرور `server.py`.
+ *      سرور خودش زنجیره دارد: BrsApi (فقط با کلید) ‖ tsetmc-cdn ‖ اسنپ‌شات،
+ *      و منابع وابسته به شبکهٔ ایران (old.tsetmc / بورس‌تریدر / tablokhani) پس از آن‌ها.
+ *      پاکتِ `kind:"live-cdn"` که از سرور می‌آید جزئی است (Lambda در بودجهٔ زمانی
+ *      ~۳۰ نماد می‌گیرد)، پس در ادامه با اسکن مرورگر ادغام می‌شود — نه دور انداختن.
+ *   ۲) BrsApi فقط از پروکسی سرور (قوانین سرویس، CORS Proxy و کلید مرورگری را منع می‌کند).
+ *   ۳) سرویس رسمی TSETMC (بدون کلید) → `old.tsetmc.com/tsev2/data/MarketWatchInit.aspx`
+ *      + `ClientTypeAll.aspx`؛ بیرون ایران در دسترس نیست، پس سریع (۴٫۵ث/۲مسیر) شکست می‌خورد.
  *   ۴) **اسکن بذری CDN رسمی** (assets/js/cdn.js) → `cdn.tsetmc.com` با CORS مجاز —
  *      فهرست نماد↔شناسه از data/seed-symbols.json و قیمت/ارزش/حجم واقعی از
  *      GetClosingPriceDailyList هر شناسه؛ ۱۰۰٪ واقعی با پوشش جزئی (kind: live-cdn)
