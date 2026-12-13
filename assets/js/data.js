@@ -1,11 +1,15 @@
 /**
  * data.js — لایه داده تابلورادار
  *
- * زنجیره منبع (از مطمئن‌ترین در دسترس‌ترین):
- *   ۱) پروکسی هم‌ریشه  /api/market       → سرور `server.py` (TSETMC → بورس‌تریدر → اسنپ‌شات)
- *   ۲) BrsApi فقط از پروکسی امن سرور → `Api.BrsApi.ir/Tsetmc/AllSymbols.php`
- *   ۳) سرویس رسمی TSETMC (بدون کلید)      → `old.tsetmc.com/tsev2/data/MarketWatchInit.aspx`
- *      + `ClientTypeAll.aspx` برای حقیقی/حقوقی (قالب رسمی؛ پارسر در `sources.js`)
+ * زنجیره منبع، به ترتیبی که در کد اجرا می‌شود:
+ *   ۱) پروکسی هم‌ریشه `/api/market` → سرور `server.py`.
+ *      سرور خودش زنجیره دارد: BrsApi (فقط با کلید) ‖ tsetmc-cdn ‖ اسنپ‌شات،
+ *      و منابع وابسته به شبکهٔ ایران (old.tsetmc / بورس‌تریدر / tablokhani) پس از آن‌ها.
+ *      پاکتِ `kind:"live-cdn"` که از سرور می‌آید جزئی است (Lambda در بودجهٔ زمانی
+ *      ~۳۰ نماد می‌گیرد)، پس در ادامه با اسکن مرورگر ادغام می‌شود — نه دور انداختن.
+ *   ۲) BrsApi فقط از پروکسی سرور (قوانین سرویس، CORS Proxy و کلید مرورگری را منع می‌کند).
+ *   ۳) سرویس رسمی TSETMC (بدون کلید) → `old.tsetmc.com/tsev2/data/MarketWatchInit.aspx`
+ *      + `ClientTypeAll.aspx`؛ بیرون ایران در دسترس نیست، پس سریع (۴٫۵ث/۲مسیر) شکست می‌خورد.
  *   ۴) **اسکن بذری CDN رسمی** (assets/js/cdn.js) → `cdn.tsetmc.com` با CORS مجاز —
  *      فهرست نماد↔شناسه از data/seed-symbols.json و قیمت/ارزش/حجم واقعی از
  *      GetClosingPriceDailyList هر شناسه؛ ۱۰۰٪ واقعی با پوشش جزئی (kind: live-cdn)
@@ -161,15 +165,27 @@ export async function fetchMarketSnapshot(opts = {}) {
   const log = [];
 
   /* ۱) پروکسی هم‌ریشه (server.py) — داده را سرور از TSETMC/بورس‌تریدر می‌آورد */
+  let serverCdnRows = null;   // پاکتِ جزئی live-cdn سرور → ورودی ادغام با اسکن مرورگر
   try {
     const { data, route } = await fetchSmart('/api/market', { tag: 'proxy' });
     const rows = extractArray(data);
     const kind = data?.kind || (data?.instruments?.length ? 'live' : '');
-    const minimumRows = kind === 'live-partial' ? 1 : 31;
-    if (rows.length >= minimumRows && kind !== 'simulated' && !rows.some(r => r?.synthetic === true)) {
+    /* live-cdn = اسکن بذری CDN؛ عمداً «جزئی» است (سهمیهٔ زمانی/شبکه)، پس آستانهٔ
+     * ۳۱ ردیفیِ پاکت کامل را ندارد — وگرنه پاسخ معتبرِ سرور دور ریخته می‌شد. */
+    const minimumRows = kind === 'live-partial' || kind === 'live-cdn' ? 1 : 31;
+    /* پاکتِ «live-cdn» سرور معمولاً جزئی است (Lambda سهمیهٔ اتصال دارد و در ۶٫۵ ثانیه
+     * فقط چند ده نماد می‌گیرد). برگرداندنِ همان ۳۳ ردیف و بس، جدول را کم‌عمق می‌کند؛
+     * پس به‌جای return فوری، ردیف‌ها را به اسکن CDNِ خودِ مرورگر می‌سپاریم تا با هم
+     * ادغام و کامل شوند (سرور: idx/سرعت، مرورگر: پوشش). */
+    serverCdnRows = kind === 'live-cdn' && rows.length < 120 ? rows : null;
+    if (serverCdnRows) log.push(`proxy:ok(live-cdn:${rows.length}→ادامه در مرورگر)`);
+    if (!serverCdnRows && rows.length >= minimumRows && kind !== 'simulated'
+        && !rows.some(r => r?.synthetic === true)) {
       return {
         rows, source: data.source || 'پروکسی محلی /api/market', kind, route,
-        live: kind === 'live' || kind === 'live-partial',
+        /* live-cdn هم دادهٔ واقعی CDN است؛ نبودنش در این شرط باعث می‌شد داشبورد
+         * با وجود ۴۰ ردیف واقعی، «داده زنده در دسترس نبود» نشان دهد. */
+        live: kind === 'live' || kind === 'live-partial' || kind === 'live-cdn',
         asOf: data.as_of || '', indices: data.indices || null,
         marketState: data.market_state || null, overview: data.market_overview || null,
         log: [...log, `proxy:ok(${kind})`],
@@ -207,25 +223,50 @@ export async function fetchMarketSnapshot(opts = {}) {
   } catch (e) { log.push(`tsetmc:${String(e.message).slice(0, 60)}`); }
 
   /* ۳٫۵) اسکن بذری CDN رسمی (cdn.tsetmc.com — CORS مجاز) — ۱۰۰٪ واقعی با پوشش جزئی
-   *      برای هر نمادِ فایل بذری یک درخواست تاریخچه روزانه؛ فقط وقتی منابع فهرست‌دهنده
-   *      (سرور/MarketWatchInit) در دسترس نبودند اجرا می‌شود تا بار بی‌مورد روی CDN نیفتد. */
+   *
+   * چرا اینجا و چرا با بودجهٔ زمانی (ریشهٔ «لود نمی‌شود» روی Vercel):
+   *   الف) پیش از رسیدن به این مرحله، ① انتظار `/api/market` (سرور تا ~۲۰ ثانیه روی منابع
+   *       ایران می‌ماند) و ② تلاش مستقیم/پراکسی old.tsetmc (۲ مسیر × ۴٫۵ ثانیه) هزینه شده
+   *       است؛ پس اسکن CDN در عمل دیر شروع می‌شد. حالا خودِ سرور هم `tsetmc-cdn` را دارد،
+   *       ولی مرورگر نباید به آن وابسته بماند.
+   *   ب) بورس‌تریدر (④) برای هر نماد یک درخواست HTML با فاصلهٔ اجباری می‌زند؛ اگر CDN بعد
+   *       از آن می‌آمد، بودجه پیش از شروع اسکن تمام می‌شد. ترتیب فعلی CDN پیش از آن است.
+   *   ج) اسکن سقف زمانی و پیش‌نمایش تدریجی دارد (onSeedPreview)، پس جدول از همان ثانیه‌های
+   *       اول پر می‌شود و اگر سهمیهٔ ابریِ Vercel (اشتراک IP) کند شد، هرچه جمع شده نمایش
+   *       داده می‌شود؛ بقیه در تازه‌سازی بعدی/کش نشست کامل می‌شود. */
+  const seedScanRows = [];
+  const seedServerRows = serverCdnRows ? serverCdnRows.slice() : [];
   try {
     const seedRes = await fetch('data/seed-symbols.json')
       .then(r => (r.ok ? r.json() : null));
     const seedSymbols = seedRes?.symbols || [];
     if (seedSymbols.length >= 50) {
+      const codemap = loadCodemap();
       const scan = await cdnSeedScan({
-        seedSymbols, codemap: loadCodemap(),
+        seedSymbols, codemap,
         concurrency: 12,
+        maxSymbols: 500,
+        /* بودجهٔ زمانی: با کش سردِ Cloudflare و سهمیهٔ اشتراکی، ۵۰۰ شناسه ممکن است
+         * ده‌ها ثانیه طول بکشد؛ ۲۶ ثانیه یعنی کاربر حداکثر همین‌قدر منتظر می‌ماند. */
+        timeBudgetMs: 26000,
+        previewEvery: 20,
         onPreview: (partial, done, total) => opts.onSeedPreview?.(partial, done, total),
         onProgress: (done, total, ok, failed) => {
           if (done % 100 === 0 || done === total) log.push(`cdn-seed:${done}/${total}(ok:${ok},fail:${failed})`);
         },
       });
+      seedScanRows.push(...scan.rows);
+      /* ادغام با ردیف‌هایی که سرور پیش از این داده بود: کلید = شناسهٔ رسمی */
+      if (seedServerRows.length) {
+        const seen = new Set(seedScanRows.map(r => String(r.insCode || r.l18)));
+        const extra = seedServerRows.filter(r => !seen.has(String(r.insCode || r.l18)));
+        if (extra.length) { seedScanRows.push(...extra); log.push(`cdn-seed:+${extra.length} از سرور`); }
+      }
       if (scan.rows.length >= 30) {
-        writeSeedCache(scan.rows, scan.asOf);
+        writeSeedCache(seedScanRows, scan.asOf);
         return {
-          rows: scan.rows, source: `CDN رسمی TSETMC (اسکن بذری ${scan.ok} نماد)`,
+          rows: seedScanRows,
+          source: `CDN رسمی TSETMC (اسکن بذری ${seedScanRows.length} نماد${scan.overBudget ? ' · ادامه در تازه‌سازی' : ''})`,
           kind: 'live-cdn', live: true, route: 'cdn.tsetmc.com مستقیم', log,
           asOf: scan.asOf, indices: null,
           marketState: null, overview: null,
@@ -251,14 +292,39 @@ export async function fetchMarketSnapshot(opts = {}) {
       } catch { /* نماد بعدی */ }
     }
     if (rows.length >= 5) {
+      /* بورس‌تریدر فقط ۵–۱۰ نماد پرگردش را می‌دهد. اگر اسکن بذری CDN بخشی از بازار را
+       * همین حالا گرفته باشد، با آن ادغام می‌شود (شناسه و نام از CDN، جزئیات پول حقیقی
+       * از بورس‌تریدر) تا جدول به‌جای ۵ ردیف، پوشش واقعی اسکن را نشان دهد. */
+      const bySym = new Map(rows.map(r => [String(r.l18), { ...r }]));
+      let added = 0;
+      for (const r of seedScanRows) {
+        const key = String(r.l18);
+        const bt = bySym.get(key);
+        if (bt) Object.assign(bt, { ...r, ...bt, insCode: bt.insCode || r.insCode });
+        else { bySym.set(key, r); added++; }
+      }
       return {
-        rows, source: `bourse-trader.ir (پوشش جزئی: ${rows.length} نماد پرگردش)`,
+        rows: [...bySym.values()],
+        source: `bourse-trader.ir + CDN (${rows.length} نماد پرگردش${added ? ` + ${added} از اسکن CDN` : ''})`,
         kind: 'live-partial', live: true, overview, log,
         asOf: new Date().toISOString().slice(0, 16).replace('T', ' '),
       };
     }
     log.push('bt:partial');
   } catch (e) { log.push(`bt:${String(e.message).slice(0, 60)}`); }
+
+  /* ۴٫۵) اگر اسکن CDN شروع شده بود اما زیر آستانه ماند، همان ردیف‌های واقعی را
+   *      همراهِ خطا برمی‌گردانیم تا داشبورد «هیچ منبعی پاسخ نداد» روی داده‌ٔ موجود نزند. */
+  if (seedScanRows.length) {
+    writeSeedCache(seedScanRows, '');
+    return {
+      rows: seedScanRows.slice(),
+      source: `CDN رسمی TSETMC (اسکن جزئی ${seedScanRows.length} نماد — سهمیهٔ شبکه محدود بود)`,
+      kind: 'live-cdn', live: true, route: 'cdn.tsetmc.com مستقیم', log,
+      asOf: '', indices: null, marketState: null, overview: null,
+      partial: true,
+    };
+  }
 
   /* ۵) فقط اسنپ‌شات واقعی محلی؛ نمونهٔ شبیه‌سازی‌شده fail-closed رد می‌شود. */
   try {

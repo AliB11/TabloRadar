@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -218,9 +219,92 @@ def source_snapshot() -> dict:
     }
 
 
+MIN_CDN_ROWS = 12
+
+
+def source_cdn_seed() -> dict:
+    """سنگر CDN رسمی: نقشهٔ بذری نماد↔شناسه + قیمت/حجم/ارزش هر نماد از cdn.tsetmc.com.
+
+    چرا لازم است: در محیط میزبانی خارج ایران (Vercel) سرویس قدیمی
+    `old.tsetmc.com/tsev2/data/MarketWatchInit.aspx` پاسخ نمی‌دهد؛ قبلاً کل زنجیره
+    به اسنپ‌شاتِ شبیه‌سازی‌شده می‌رسید که fail-closed رد می‌شد و داشبورد «هیچ منبعی
+    پاسخ نداد» می‌ماند. CDN رسمی از همان محیط در دسترس است و همین اسکن را مرورگر
+    هم انجام می‌دهد (assets/js/cdn.js) — این‌جا همان قرارداد سمت سرور اجرا می‌شود.
+    """
+    limit = int(os.environ.get("TR_CDN_SEED_LIMIT", "320"))
+    conc = int(os.environ.get("TR_CDN_SEED_CONC", "8"))
+    # بودجهٔ ۶٫۵ ثانیه: مرورگر فقط ۹ ثانیه روی /api/market صبر می‌کند؛ اسکن سرور باید
+    # همیشه پیش از آن برگردد (وگرنه عملاً «هیچ منبعی» دیده می‌شد).
+    budget = float(os.environ.get("TR_CDN_SEED_BUDGET", "6.5"))
+    # هم‌زمانی محافظه‌کارانه + ترویج تهاجمی؛ timeout هر درخواست کوتاه‌تر از بودجه تا
+    # اتصال‌های راکد (سهمیهٔ سرد Vercel) کل بودجه را نخورند.
+    def run(_window: int = 0) -> dict:
+        return TL.cdn_seed_scan(limit=limit, concurrency=conc,
+                                timeout=float(os.environ.get("TR_CDN_SEED_TIMEOUT", "4")),
+                                budget=budget,
+                                workers=int(os.environ.get("TR_CDN_SEED_WORKERS", "64")))
+
+    scan = cached("market:cdn-seed", 60, run)
+    rows = list(scan["rows"])
+    if len(rows) < MIN_CDN_ROWS:
+        detail = (f"تلاش: {scan.get('attempted', 0)} · خطاها: {scan.get('errors') or '—'} · "
+                  f"زمان: {scan.get('elapsedMs', 0)}ms")
+        raise RuntimeError(f"اسکن بذری CDN فقط {len(rows)} نماد داد ({detail})")
+
+    # پوشش تجمعی: هر اسکن فقط ~۳۰ نماد می‌گیرد (بودجهٔ ۶٫۵ث). اگر همیشه از ابتدای
+    # فهرست شروع شود، بازار برای همیشه ۳۰ نماد می‌ماند. پس هر ۶۰ ثانیه پنجرهٔ بعدی
+    # فهرست هم اسکن و با کش تجمعی ادغام می‌شود (کلید = شناسهٔ رسمی، تازه‌تر برنده).
+    # نتیجه: بدون هیچ هزینه‌ای در زمان پاسخ، پوشش طی چند دقیقه به کل فهرست می‌رسد.
+    state = _cache.get("market:cdn-seed:acc")
+    now = time.time()
+    acc: dict = state[1] if state else {"byCode": {}, "window": 0}
+    for r in rows:
+        code = str(r.get("insCode") or r.get("l18"))
+        acc["byCode"][code] = r
+    if state is None or now - state[0] >= 60:
+        window = int(acc.get("window", 0))
+        acc["window"] = window + 1
+        with _lock:
+            _cache["market:cdn-seed:acc"] = (now, acc)
+        # پنجرهٔ بعدی در رشته‌ای جدا (بدون تأخیر دادن به همین پاسخ)
+        try:
+            def background() -> None:
+                try:
+                    run(acc["window"])
+                except Exception:  # noqa: BLE001 — پوشش تجمعی نباید چیزی را بشکند
+                    pass
+            threading.Thread(target=background, daemon=True).start()
+        except RuntimeError:
+            pass
+
+    merged = list(acc["byCode"].values())
+    return {
+        "kind": "live-cdn",
+        "source": f"CDN رسمی TSETMC (اسکن بذری سرور: {len(merged)} نماد"
+                  f"{' · سقف زمان' if scan.get('overBudget') else ''})",
+        "as_of": scan["as_of"],
+        "instruments": merged,
+        "indices": {},
+        "market_state": {},
+        "quality": {"instruments": len(merged), "failed": scan["failed"],
+                    "partial": True, "provider": "tsetmc-cdn",
+                    "over_budget": bool(scan.get("overBudget")),
+                    "attempted": scan.get("attempted"),
+                    "aggressive": scan.get("aggressive"),
+                    "errors": scan.get("errors") or None,
+                    "elapsed_ms": scan.get("elapsedMs"),
+                    "this_scan": scan["ok"],
+                    "windows": acc.get("window", 0),
+                    "last_session": scan["lastSession"]},
+    }
+
+
 PROVIDERS = (
     ("brsapi", source_brsapi),
     ("tsetmc", source_tsetmc),
+    # CDN پیش از منابع HTML/پروکسی: از هر میزبانی در دسترس است و کامل‌ترین دنبالهٔ
+    # میدانی (قیمت/آخرین/دیروز/حجم/ارزش) را با شناسهٔ رسمی می‌دهد.
+    ("tsetmc-cdn", source_cdn_seed),
     ("bourse-trader", source_bourse_trader),
     ("tablokhani", source_tablokhani),
     ("snapshot", source_snapshot),
@@ -230,21 +314,87 @@ PROVIDERS = (
 # شکست کلِ زنجیره موقتاً کش می‌شود تا تلاش‌های خودکار مرورگر (هر ۳۰ ثانیه)
 # هر بار همه منابع را با تایم‌اوت ۱۵ ثانیه‌ای از نو نکاوبند (ممکن است دقیقه‌ها طول بکشد).
 _MARKET_FAIL: dict[str, object] = {"t": 0.0, "err": ""}
-MARKET_FAIL_TTL = 20.0
+MARKET_FAIL_TTL = 8.0
+
+
+def _run_provider(name: str, fn) -> tuple[str, dict | None, str]:
+    """اجرای یک منبع و برگرداندن (نام، پاکت یا None، پیام خطا)."""
+    try:
+        env = fn() if name == "snapshot" else cached(
+            f"market:{name}", 45 if name != "bourse-trader" else 180, fn)
+        if env.get("kind") == "simulated" or any(r.get("synthetic") for r in env.get("instruments", [])):
+            return name, None, "rejected-simulated"
+        return name, env, ""
+    except Exception as e:  # noqa: BLE001
+        return name, None, str(e)[:80]
 
 
 def market_envelope() -> tuple[dict, list[str]]:
-    """اولین منبع واقعی موفق؛ دادهٔ شبیه‌سازی‌شده هرگز از API بازار عبور نمی‌کند."""
+    """اولین منبع واقعی موفق؛ دادهٔ شبیه‌سازی‌شده هرگز از API بازار عبور نمی‌کند.
+
+    دو دسته‌اند: «در دسترس از هر میزبانی» (cdn-seed / brsapi / snapshot) و «وابسته به
+    شبکهٔ ایران» (tsetmc / bourse-trader / tablokhani). دستهٔ اول به‌موازات شروع می‌شود،
+    پس میزبانِ دوردستی که به old.tsetmc دسترسی ندارد دیگر ۱۵ ثانیه منتظرِ تایم‌اوت آن
+    نمی‌ماند و پاسخِ CDN در همان بودجهٔ زمانی ۹ ثانیه‌ای مرورگر می‌رسد.
+
+    ترتیبِ ترجیح همان PROVIDERS است (کیفیت داده: brsapi > tsetmc > cdn > ...).
+    """
     now = time.time()
     with _lock:
         cached_err = str(_MARKET_FAIL.get("err") or "")
         if cached_err and now - float(_MARKET_FAIL.get("t") or 0) < MARKET_FAIL_TTL:
             raise RuntimeError(cached_err)
-    log: list[str] = []
-    for name, fn in PROVIDERS:
+
+    order = {name: i for i, (name, _) in enumerate(PROVIDERS)}
+    reachable = ("brsapi", "tsetmc-cdn", "snapshot")
+    fast = [(n, f) for n, f in PROVIDERS if n in reachable]
+    slow = [(n, f) for n, f in PROVIDERS if n not in reachable]
+
+    results: dict[str, dict] = {}
+    errors: dict[str, str] = {}
+    pool = ThreadPoolExecutor(max_workers=max(1, len(fast)))
+    futures = {pool.submit(_run_provider, n, f): n for n, f in fast}
+    try:
+        for fut in as_completed(futures):
+            name, env, err = fut.result()
+            if env:
+                results[name] = env
+            else:
+                errors[name] = err
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    def first_ok():
+        for name in sorted(results, key=lambda n: order.get(n, 99)):
+            return name, results[name]
+        return None, None
+
+    def cached_env(name: str) -> dict | None:
+        hit = _cache.get(f"market:{name}")
+        if hit and (hit[1].get("kind") not in (None, "simulated")):
+            return hit[1]
+        return None
+
+    name, env = first_ok()
+    if env:
+        with _lock:
+            _MARKET_FAIL["err"] = ""
+        return env, [f"{name}:ok"] + [f"{k}:{v}" for k, v in errors.items()]
+
+    log = [f"{k}:{v}" for k, v in errors.items()]
+    # دستهٔ «شبکهٔ ایران» فقط وقتی سراغش می‌رویم که CDN هم چیزی نداده باشد؛ و از آن میان
+    # ترتیب بورس‌تریدر > tsetmc > ... است. `tsetmc` در Vercel قبلاً ۳۰ ثانیه از عمر
+    # تابع را می‌خورد و /api/market هرگز پیش از تایم‌اوت ۹ثانیه‌ای مرورگر برنمی‌گشت.
+    for name, fn in sorted(slow, key=lambda p: (p[0] != "bourse-trader", order.get(p[0], 99))):
+        if name == "tsetmc":
+            hit = cached_env(name)
+            if hit:
+                with _lock:
+                    _MARKET_FAIL["err"] = ""
+                return hit, log + [f"{name}:cached"]
+            continue
         try:
-            env = fn() if name == "snapshot" else cached(
-                f"market:{name}", 45 if name != "bourse-trader" else 180, fn)
+            env = cached(f"market:{name}", 180 if name == "bourse-trader" else 45, fn)
             if env.get("kind") == "simulated" or any(r.get("synthetic") for r in env.get("instruments", [])):
                 log.append(f"{name}:rejected-simulated")
                 continue
@@ -253,6 +403,7 @@ def market_envelope() -> tuple[dict, list[str]]:
             return env, log + [f"{name}:ok"]
         except Exception as e:  # noqa: BLE001
             log.append(f"{name}:{str(e)[:80]}")
+
     err = "هیچ منبع واقعی در دسترس نیست | " + " | ".join(log)
     with _lock:
         _MARKET_FAIL["t"] = time.time()

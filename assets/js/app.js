@@ -193,8 +193,8 @@ async function scan({ manual = false, withHistory = true } = {}) {
     }
   }
   U.notice('load', primedLocal
-    ? `${U.esc('اتصال به منبع داده …')} نمایش موقت از اسنپ‌شات محلی <span class="spin"></span>`
-    : `${U.esc('اتصال به منابع داده …')} <span class="spin"></span>`);
+    ? `${U.esc('اتصال به منبع داده …')} نمایش موقت از دادهٔ موجود؛ نتیجهٔ تازه جایگزین می‌شود <span class="spin"></span>`
+    : `${U.esc('اتصال به منابع داده …')} اگر این پیام بیش از چند ثانیه ماند، واکشی دستی (<span class="mono" dir="ltr">r</span>) یا «واکشی مجدد» را بزنید <span class="spin"></span>`);
   U.termLog('INFO', manual ? `درخواست واکشی دستی (#${S.attempt})` : `آغاز پایپ‌لاین تحلیل کمی (#${S.attempt})`);
 
   try {
@@ -205,7 +205,11 @@ async function scan({ manual = false, withHistory = true } = {}) {
       historyFor: 0,
       enrichFor: 0,
       onSeedPreview: (partial, done, total) => {
-        if (primedLocal || !partial?.length || partial.length < 25) return;
+        /* پیش‌نمایش تدریجی: از همان ۲۰ ردیف اول جدول پر می‌شود. اگر اسکن قبلی
+         * (کش نشست/اسنپ‌شات) چیزی نشان می‌دهد، فقط وقتی جایگزین می‌شود که
+         * ردیف‌های تازه بیشتر باشند تا جدول بین دو رندر عقب‌گرد نکند. */
+        if (!partial?.length) return;
+        if (primedLocal && partial.length < (S.insts.length || 0) * 0.6) return;
         S.insts = normalizeAll(partial);
         S.meta = { live: true, source: `CDN رسمی TSETMC (اسکن بذری ${done}/${total} …)`,
           at: new Date(), route: 'cdn.tsetmc.com مستقیم', kind: 'live-cdn', asOf: '',
@@ -213,7 +217,7 @@ async function scan({ manual = false, withHistory = true } = {}) {
         S.meta.historyOk = false;
         recompute();
         renderAll();
-        U.notice('load', `اسکن زندهٔ CDN — ${fmtNum(done)}/${fmtNum(total)} نماد دریافت شد؛ جدول در حال تکمیل است <span class="spin"></span>`);
+        U.notice('load', `<b>اسکن زندهٔ CDN رسمی</b> — ${fmtNum(partial.length)} نماد واقعی دریافت شد (${fmtNum(done)}/${fmtNum(total)} بررسی‌شده)؛ جدول در حال تکمیل است <span class="spin"></span>`);
       },
     });
     S.insts = res.instruments;

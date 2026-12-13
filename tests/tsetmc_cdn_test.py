@@ -55,6 +55,39 @@ class TsetmcCdnContractTests(unittest.TestCase):
         self.assertEqual(book[0]["bid"], {"q": 100.0, "p": 3350.0, "n": 1.0})
         self.assertEqual(book[4]["ask"], {"q": 1000.0, "p": 3400.0, "n": 6.0})
 
+    def test_cdn_last_daily_and_seed_row_contract(self):
+        """سنگر CDN سرور: آخرین سطر معامله‌شده و نگاشت رکورد بذری (همان قرارداد مرورگر)."""
+        payload = {"closingPriceDaily": [
+            {"dEven": 20261213, "priceFirst": 5800.0, "priceMax": 5980.0, "priceMin": 5790.0,
+             "pClosing": 5970.0, "pDrCotVal": 5980.0, "priceYesterday": 5810.0,
+             "zTotTran": 30935.0, "qTotTran5J": 2727265981.0, "qTotCap": 16279613713640.0},
+        ]}
+        with mock.patch.object(tl, "http_get", return_value=json.dumps(payload)):
+            bar = tl.cdn_last_daily(CODE)
+        self.assertEqual(bar["py"], 5810.0)
+        self.assertEqual(bar["v"], 2727265981.0)
+        self.assertEqual(bar["val"], 16279613713640.0)
+
+        row = tl.seed_row_to_instrument(
+            {"i": CODE, "s": "فولاد", "n": "فولاد مباركه اصفهان", "m": "بورس", "b": "بازار اول"}, bar)
+        self.assertEqual(row["insCode"], CODE)
+        self.assertEqual((row["py"], row["pc"], row["pl"]), (5810.0, 5970.0, 5980.0))
+        self.assertEqual(row["tvol"], 2727265981.0)          # حجم، نه ارزش (قرارداد qTotTran5J)
+        self.assertEqual(row["tval"], 16279613713640.0)      # ارزش (قرارداد qTotCap)
+        self.assertEqual(row["market"], "بورس")
+        self.assertEqual(row["lastSession"], "20261213")
+        self.assertFalse(row["synthetic"])
+
+    def test_cdn_last_daily_rejects_non_trading_row(self):
+        """روز بدون معامله (همه‌صفر) هرگز به‌عنوان کندل واقعی پذیرفته نمی‌شود."""
+        payload = {"closingPriceDaily": [
+            {"dEven": 20261213, "priceFirst": 0, "priceMax": 0, "priceMin": 0,
+             "pClosing": 5970.0, "qTotTran5J": 0, "qTotCap": 0, "zTotTran": 0},
+        ]}
+        with mock.patch.object(tl, "http_get", return_value=json.dumps(payload)):
+            with self.assertRaises(ValueError):
+                tl.cdn_last_daily(CODE)
+
 
 if __name__ == "__main__":
     unittest.main()

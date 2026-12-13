@@ -137,9 +137,12 @@ export function mapDailyList(resp) {
  */
 export function dailyRowToRaw(sym, b) {
   if (!b) return null;
+  /* صنعت: در فایل بذری ستون `g` خالی است؛ از کتابخانهٔ خودآموز صنعت پر می‌شود و
+   * اگر آن هم نبود `—` می‌ماند (صفر/مقدار ساختگی ساخته نمی‌شود). */
+  const sector = sym.g || readSectorCache()[sym.s] || '—';
   return {
     insCode: String(sym.i),
-    l18: sym.s, l30: sym.n || sym.s, cs: sym.g || '—',
+    l18: sym.s, l30: sym.n || sym.s, cs: sector,
     cgrValCotTitle: `${sym.b || 'بازار اول'} ${sym.m || ''}`.trim(),
     flowTitle: sym.m || '',
     py: toNum(b.pyRef || b.c),                   // priceYesterday رسمی همان سطر
@@ -193,17 +196,43 @@ export function loadCodemap() {
   } catch { return {}; }
 }
 
-/** پس از هر اسکن بازار موفق، نگاشت نماد→شناسه برای نمادهای پرگردش ذخیره می‌شود */
+/** پس از هر اسکن بازار موفق، نگاشت نماد→شناسه برای نمادهای پرگردش ذخیره می‌شود.
+ *  وقتی نماد از شناسنامهٔ رسمی صنعت دارد (cdnSector)، آن هم در کتابخانه می‌ماند تا
+ *  اسکن بعدی از همان ابتدا صنعت‌دار باشد (هیت‌مپ/فیلتر صنعت خالی نماند). */
 export function saveCodemap(insts, max = 1200) {
   try {
     const cur = loadCodemap();
+    const sectors = loadSectorMap();
     const sorted = [...insts]
       .filter(i => i.l18 && i.insCode)
       .sort((a, b) => (b.tval || 0) - (a.tval || 0))
       .slice(0, max);
-    for (const i of sorted) cur[i.l18] = i.insCode;
+    for (const i of sorted) {
+      cur[i.l18] = i.insCode;
+      const sec = i.cdnSector || (i.cs && i.cs !== '—' ? i.cs : '');
+      if (sec) sectors[i.l18] = sec;
+    }
     localStorage.setItem(CODEMAP_KEY, JSON.stringify(cur));
+    localStorage.setItem(SECTOR_KEY, JSON.stringify(sectors));
   } catch { /* حالت خصوصی مرورگر */ }
+}
+
+const SECTOR_KEY = 'tr.sectors.v1';
+
+/** کتابخانهٔ خودآموز صنعت (نماد → نام صنعت از شناسنامهٔ CDN) */
+export function loadSectorMap() {
+  try {
+    const o = JSON.parse(localStorage.getItem(SECTOR_KEY) || '{}');
+    return o && typeof o === 'object' ? o : {};
+  } catch { return {}; }
+}
+
+/* کش درون‌حافظه‌ای صنعت — dailyRowToRaw در حلقهٔ ۵۰۰ نمادی صدا زده می‌شود و
+ * خواندن localStorage در هر ردیف پرهزینه است. */
+let _sectorCache = null;
+function readSectorCache() {
+  if (!_sectorCache) _sectorCache = loadSectorMap();
+  return _sectorCache;
 }
 
 /** ادغام فایل بذری + کتابخانهٔ خودآموز → [{i,s,n,g,m,b}] بدون تکرار */
@@ -239,13 +268,24 @@ async function mapLimit(arr, n, fn) {
  */
 export async function cdnSeedScan({
   seedSymbols, codemap = {},
-  concurrency = 12, onProgress, onPreview, previewEvery = 30, maxSymbols = 500,
+  concurrency = 12, onProgress, onPreview, previewEvery = 20, maxSymbols = 500,
+  timeBudgetMs = 0, minRows = 0,
 } = {}) {
   const universe = mergeSeedWithCodemap(seedSymbols, codemap).slice(0, maxSymbols);
   let ok = 0, failed = 0, done = 0;
   let lastSession = '';
   const acc = [];
+  const t0 = Date.now();
+  let overBudget = false;
+  let nextPreview = Math.max(1, previewEvery);
   const rows = await mapLimit(universe, concurrency, async sym => {
+    /* سقف زمانی: پس از پایان مهلت، بقیهٔ نمادها بدون درخواست «رد» می‌شوند تا
+     * داشبورد به‌جای انتظار بی‌پایان، هرچه جمع شده را نشان دهد (کامل‌سازی در پس‌زمینه). */
+    if (timeBudgetMs > 0 && Date.now() - t0 > timeBudgetMs) {
+      overBudget = true;
+      failed++;
+      return null;
+    }
     let raw = null;
     try {
       const bars = await cdnDailyBars(sym.i, 1, { ttl: 90_000 });
@@ -255,17 +295,25 @@ export async function cdnSeedScan({
         acc.push(raw);
         // مقایسهٔ لغوی امن روی رشتهٔ 'YYYYMMDD' (عرض ثابت)
         if (raw.lastSession && raw.lastSession > (lastSession || '')) lastSession = raw.lastSession;
+        /* پیش‌نمایش بر مبنای «تعداد ردیف جمع‌شده» است نه شمارندهٔ درخواست — وگرنه
+         * با نمادهای خطادار، جدول دیر یا هرگز پیش‌نمایش نمی‌گرفت. */
+        if (onPreview && acc.length >= nextPreview) {
+          nextPreview = acc.length + Math.max(1, previewEvery);
+          onPreview(acc.slice(), done, universe.length);
+        }
       } else failed++;
     } catch { failed++; }
     done++;
-    if (onPreview && raw && done % previewEvery === 0) onPreview(acc.slice(), done, universe.length);
     if (done % 25 === 0 || done === universe.length) onProgress?.(done, universe.length, ok, failed);
     return raw;
   });
+  if (minRows > 0 && acc.length && acc.length < minRows && onPreview) {
+    onPreview(acc.slice(), done, universe.length);   // آخرین پیش‌نمایش پایان اسکن
+  }
   return {
     rows: rows.filter(Boolean),
     asOf: lastSession ? `${lastSession.slice(0, 4)}/${lastSession.slice(4, 6)}/${lastSession.slice(6)}` : '',
-    ok, failed, lastSession,
+    ok, failed, lastSession, total: universe.length, overBudget,
   };
 }
 

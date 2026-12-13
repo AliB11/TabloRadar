@@ -301,3 +301,105 @@ test('زنجیرهٔ data.js: پاسخ موفق /api/market (instruments) پذی
     globalThis.fetch = savedFetch;
   }
 });
+
+/* ─────────── ۹. محیط میزبانی خارج ایران: old.tsetmc/bourse-trader قطع، CDN باز ───────────
+ * علت «لود نشدن» نسخهٔ مستقر: زنجیره پیش از CDN تمام بودجه/خطا را صرف منابعی می‌کرد که
+ * از Vercel پاسخ نمی‌دهند؛ اسکن بذری CDN دیر یا هرگز شروع نمی‌شد. این آزمون همان
+ * محیط را شبیه‌سازی می‌کند: پروکسی ۴۰۴، منابع ایران NetworkError، فقط CDN پاسخ‌گو. */
+
+test('زنجیرهٔ data.js: در محیط خارج ایران، CDN رسمی زودتر از بودجه تمام‌شده به داد می‌رسد', async () => {
+  const { fetchMarketSnapshot } = await import('../assets/js/data.js');
+  const seed = JSON.parse(readFileSync(join(ROOT, 'data', 'seed-symbols.json'), 'utf8'));
+  const symbols = seed.symbols.slice(0, 40 + 30);   // ≥۵۰: آستانهٔ پذیرش فایل بذری
+  const liveBars = JSON.parse(fix('cdn_daily_list.json'));
+  const okResp = obj => ({ ok: true, status: 200, text: async () => JSON.stringify(obj), json: async () => obj });
+  const savedFetch = globalThis.fetch;
+  let cdnCalls = 0;
+  globalThis.fetch = async url => {
+    const u = String(url);
+    if (u.includes('seed-symbols.json')) return okResp({ symbols });
+    if (u.includes('cdn.tsetmc.com')) { cdnCalls++; return okResp(liveBars); }
+    if (u.startsWith('/')) return { ok: false, status: 404, text: async () => '' };   // پروکسی Vercel
+    throw new TypeError('Failed to fetch (Iran-only host)');                          // old.tsetmc / bourse-trader
+  };
+  const previews = [];
+  try {
+    const snap = await fetchMarketSnapshot({ onSeedPreview: (rows) => previews.push(rows.length) });
+    assert.equal(snap.kind, 'live-cdn', `kind=${snap.kind} source=${snap.source}`);
+    assert.equal(snap.live, true);
+    assert.equal(snap.rows.length, symbols.length, 'همهٔ ردیف‌های اسکن بذری باید برگردند');
+    assert.ok(cdnCalls >= symbols.length, `تماس‌های CDN=${cdnCalls}`);
+    assert.ok(previews.length > 0, 'پیش‌نمایش تدریجی جدول فعال شود');
+    assert.ok(snap.rows.every(r => r.synthetic === false && r.provenance === 'tsetmc-cdn'));
+    assert.ok(snap.rows[0].insCode && snap.rows[0].pl > 0);
+    assert.match(snap.asOf, /^\d{4}\/\d{2}\/\d{2}$/);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('زنجیرهٔ data.js: اسکن CDN نیمه‌کاره به‌جای «هیچ منبعی نبود» برگردانده می‌شود', async () => {
+  const { fetchMarketSnapshot } = await import('../assets/js/data.js');
+  const seed = JSON.parse(readFileSync(join(ROOT, 'data', 'seed-symbols.json'), 'utf8'));
+  /* نمادهای متمایز از آزمون قبل: کش ۹۰ثانیه‌ای CDN درون‌ماژولی نباید نتیجه را عوض کند */
+  const symbols = seed.symbols.slice(220, 280);
+  const liveBars = JSON.parse(fix('cdn_daily_list.json'));
+  let served = 0;
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const u = String(url);
+    if (u.includes('seed-symbols.json')) return { ok: true, status: 200, json: async () => ({ symbols }) };
+    if (u.includes('cdn.tsetmc.com')) {
+      served++;
+      /* فقط ۱۲ نماد پاسخ می‌دهند — زیر آستانهٔ ۳۰ ردیفی؛ بقیه خطای شبکه */
+      if (served > 12) throw new TypeError('CDN rate limited');
+      return { ok: true, status: 200, json: async () => liveBars };
+    }
+    if (u.startsWith('/')) return { ok: false, status: 404 };
+    throw new TypeError('blocked');
+  };
+  try {
+    const snap = await fetchMarketSnapshot();
+    assert.equal(snap.kind, 'live-cdn');
+    assert.equal(snap.partial, true, 'برچسب جزئی باید ست شود');
+    assert.equal(snap.rows.length, 12, `rows=${snap.rows.length}`);
+  } finally {
+    globalThis.fetch = savedFetch;
+  }
+});
+
+test('زنجیرهٔ data.js: پاکت live-cdn سرور «زنده» شناخته می‌شود (نه اسنپ‌شات)', async () => {
+  const { fetchMarketSnapshot } = await import('../assets/js/data.js');
+  const seed = JSON.parse(readFileSync(join(ROOT, 'data', 'seed-symbols.json'), 'utf8'));
+  const rows = seed.symbols.slice(0, 14).map((s, i) => ({
+    insCode: s.i, l18: s.s, l30: s.n, market: s.m, board: s.b,
+    py: 5800 + i, pc: 5970 + i, pl: 5980 + i, tvol: 1e9, tval: 1.6e13, tno: 3000,
+    provenance: 'tsetmc-cdn', synthetic: false,
+  }));
+  const liveBars = JSON.parse(fix('cdn_daily_list.json'));
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async url => {
+    const u = String(url);
+    if (u.startsWith('/api/market')) {
+      return { ok: true, status: 200, text: async () => JSON.stringify({
+        kind: 'live-cdn', source: 'CDN رسمی TSETMC (اسکن بذری سرور: 14 نماد)',
+        as_of: '2026/12/13', instruments: rows, indices: {}, market_state: {},
+        quality: { instruments: 14, partial: true },
+      }) };
+    }
+    /* پاکت جزئی سرور باید با اسکن CDN مرورگر کامل/ادغام شود، نه دور ریخته شود */
+    if (u.includes('seed-symbols.json')) return { ok: true, status: 200, json: async () => ({ symbols: seed.symbols }) };
+    if (u.includes('cdn.tsetmc.com/api/ClosingPrice')) return { ok: true, status: 200, json: async () => liveBars };
+    if (u.startsWith('/')) return { ok: false, status: 404, text: async () => '' };
+    throw new TypeError('blocked');
+  };
+  try {
+    const snap = await fetchMarketSnapshot();
+    assert.equal(snap.kind, 'live-cdn');
+    assert.equal(snap.live, true, 'live-cdn باید live باشد');
+    assert.ok(snap.rows.length >= 14, `rows=${snap.rows.length}`);
+    const ids = new Set(snap.rows.map(r => String(r.insCode || r.l18)));
+    assert.equal(ids.size, snap.rows.length, 'ادغام نباید ردیف تکراری بسازد');
+    assert.ok(snap.log.some(l => /proxy:ok\(live-cdn/.test(l)), 'پاکت جزئی سرور باید در لاگ باشد');
+  } finally { globalThis.fetch = savedFetch; }
+});

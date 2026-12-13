@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import json
 import re
+import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -498,4 +500,218 @@ def market_snapshot(history_codes: Iterable[str] = (), history_days: int = 260,
         "as_of": as_of,
         "market_state": mw["market_state"],
         "instruments": rows,
+    }
+
+
+# ─────────────────────────── سنگر CDN (بدون old.tsetmc.com) ───────────────────────────
+
+SEED_FILE = "data/seed-symbols.json"
+
+#: flow (شناسهٔ رسمی بازار) → بازار/تابلو — همان نگاشت FLOW_MARKET
+_FLOW_TO_MARKET = {
+    "بورس": ("بورس", "بازار اول"),
+    "فرابورس": ("فرابورس", "بازار اول"),
+    "پایه": ("پایه", "زرد"),
+    "بورس کالا": ("بورس کالا", "—"),
+    "بورس انرژی": ("بورس انرژی", "—"),
+    "مشتقه": ("مشتقه", "—"),
+}
+
+
+def cdn_last_daily(ins_code: str, timeout: float = TIMEOUT) -> dict:
+    """آخرین سطر معامله‌شدهٔ یک نماد از CDN (همان endpoint اسکن بذری مرورگر).
+
+    فقط با دادهٔ کامل برمی‌گردد (OHLC/حجم/ارزش مثبت)؛ روزهای توقف ساخته نمی‌شوند.
+    """
+    body = http_get(
+        f"{CDN}ClosingPrice/GetClosingPriceDailyList/{urllib.parse.quote(str(ins_code))}/1",
+        timeout, referer="https://cdn.tsetmc.com/")
+    js = json.loads(body)
+    rows = js.get("closingPriceDaily") if isinstance(js, dict) else None
+    for r in rows or []:
+        d, o, h, l, c = (to_num(r.get(k)) for k in
+                         ("dEven", "priceFirst", "priceMax", "priceMin", "pClosing"))
+        v, val, tno = (to_num(r.get(k)) for k in ("qTotTran5J", "qTotCap", "zTotTran"))
+        if not all(x == x and x > 0 for x in (d, o, h, l, c, v, val, tno)):
+            continue
+        return {"d": d, "o": o, "h": h, "l": l, "c": c, "v": v, "val": val,
+                "tno": tno, "last": to_num(r.get("pDrCotVal")),
+                "py": to_num(r.get("priceYesterday"))}
+    raise ValueError(f"CDN سطر معامله‌شده ندارد ({ins_code})")
+
+
+def seed_row_to_instrument(seed: dict, bar: dict) -> dict:
+    """سطر بذری + کندل CDN → رکورد خام سازگار با موتور (همان قرارداد assets/js/cdn.js)."""
+    ins = str(seed.get("i") or "")
+    market, board = _FLOW_TO_MARKET.get(str(seed.get("m") or ""), ("نامشخص", "—"))
+    pl = to_num(bar.get("last"))
+    out: dict[str, Any] = {
+        "insCode": ins,
+        "l18": seed.get("s"), "l30": seed.get("n") or seed.get("s"),
+        "cs": seed.get("g") or None,
+        "flowTitle": f"بازار {market}" if market in ("بورس", "فرابورس") else market,
+        "cgrValCotTitle": seed.get("b") or board,
+        "market": market, "board": board,
+        "py": to_num(bar.get("py")), "pc": to_num(bar.get("c")),
+        "pl": pl if pl == pl and pl > 0 else to_num(bar.get("c")),
+        "pf": to_num(bar.get("o")), "pmin": to_num(bar.get("l")), "pmax": to_num(bar.get("h")),
+        "tvol": to_num(bar.get("v")), "tval": to_num(bar.get("val")), "tno": to_num(bar.get("tno")),
+        "lastSession": str(int(bar.get("d"))).replace(".0", "") if bar.get("d") == bar.get("d") else "",
+        "provenance": "tsetmc-cdn", "synthetic": False,
+    }
+    return {k: v for k, v in out.items() if v is not None and v == v}
+
+
+def cdn_seed_scan(seed_path: Any = None, limit: int = 500, concurrency: int = 8,
+                  timeout: float = 12.0, budget: float = 0.0, workers: int = 64) -> dict:
+    """اسکن بذری CDN برای محیطی که `old.tsetmc.com` در دسترس نیست (Vercel خارج ایران).
+
+    نقشهٔ نماد↔شناسه از `data/seed-symbols.json` (نقشهٔ رسمی TSETMC) خوانده می‌شود؛ هیچ
+    شناسه‌ای حدس زده نمی‌شود. قیمت/حجم/ارزش هر نماد از CDN رسمی — ۱۰۰٪ واقعی، پوشش جزئی.
+
+    پویش دوحالته است و بودجه (`budget`) در هر دو حال حاکم است:
+      ۱) اسکن «بی‌سقف» وقتی همهٔ CDN پاسخ می‌دهد (سریع، همان مسیر مطمئن پیشین)،
+      ۲) «تهاجمی» وقتی CDN کند/محدود شده: استخر بزرگ‌تر (`workers`) از روی فهرست،
+         پیش از پایان بودجه. اگر حالت ۱ کند باشد، در میانهٔ کار به حالت ۲ می‌پریم —
+         چون در Vercel سهمیهٔ اتصال سرد، نرخ هر درخواست را به چند ثانیه می‌رساند و
+         اسکن ۸-رشته‌ای فقط ۴ ردیف در ۶٫۵ ثانیه تحویل می‌داد.
+    """
+    from collections import Counter
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    from pathlib import Path
+    import time as _time
+
+    root = Path(__file__).resolve().parents[1]
+    path = Path(seed_path) if seed_path else (root / SEED_FILE)
+    seed = json.loads(path.read_text(encoding="utf-8"))
+    symbols = (seed.get("symbols") or [])[:limit]
+    if len(symbols) < 50:
+        raise RuntimeError(f"فایل بذری کوتاه است ({len(symbols)} نماد)")
+    if not symbols:
+        raise RuntimeError("فایل بذری خالی است")
+
+    rows: list[dict] = []
+    failed = 0
+    last_session = ""
+    over_budget = False
+    # نمونهٔ خطاها برای تشخیص میدانی: timeout / TLS / HTTP 429 / نبود معامله
+    errors: Counter[str] = Counter()
+    _lock_scan = threading.Lock()
+    _jit = [7]
+
+    def _attempt(sym: dict) -> tuple[dict | None, str]:
+        try:
+            bar = cdn_last_daily(str(sym.get("i")), timeout)
+            return seed_row_to_instrument(sym, bar), ""
+        except urllib.error.HTTPError as e:
+            return None, f"http{e.code}"
+        except urllib.error.URLError as e:
+            return None, "tls" if "SSL" in str(e.reason) else "urlerr"
+        except (TimeoutError, socket.timeout):
+            return None, "timeout"
+        except ValueError:
+            return None, "nobar"
+        except (OSError, json.JSONDecodeError):
+            return None, "io"
+
+    def work(sym: dict) -> tuple[dict | None, str]:
+        """یک نماد با تلاش مجدد کوتاه.
+
+        روی Vercel، CDN زیر بار هم‌زمانی Lambda خطای گذرای 502/429 و timeout می‌دهد
+        (نمونهٔ واقعی: «http502:9, nobar:2, timeout:1»). «nobar» قطعی است و تکرار
+        نمی‌شود؛ بقیه یک‌بار با تأخیر کوتاه تکرار می‌شوند تا ردیف واقعی از دست نرود.
+        """
+        row, err = _attempt(sym)
+        if row is not None or err == "nobar" or not _retryable(err):
+            return row, err
+        if deadline is not None and _time.monotonic() + 0.6 >= deadline:
+            return row, err
+        _time.sleep(0.25 + 0.35 * _retry_jitter())
+        row2, err2 = _attempt(sym)
+        return (row2, "") if row2 is not None else (None, err2 or err)
+
+    def _retryable(err: str) -> bool:
+        return err in ("timeout", "io", "urlerr") or err in ("http429", "http500", "http502",
+                                                             "http503", "http504")
+
+    def _retry_jitter() -> float:
+        # بدون random برای بازتولیدپذیری آزمون‌ها: پرش توزیع‌شده با شمارندهٔ نماد
+        with _lock_scan:
+            _jit[0] = (_jit[0] * 1103515245 + 12345) % 2147483648
+            return _jit[0] / 2147483648
+
+    t_start = _time.monotonic()
+    deadline = (t_start + budget) if budget and budget > 0 else None
+    lazy_start = (t_start + min(2.0, budget * 0.4)) if deadline else None
+    lazy_started = False
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    pending: set = set()
+    it = iter(symbols)
+    consumed = 0
+
+    def submit_one() -> bool:
+        nonlocal consumed, over_budget
+        if deadline is not None and _time.monotonic() >= deadline:
+            over_budget = True
+            return False
+        nxt = next(it, None)
+        if nxt is None:
+            return False
+        pending.add(pool.submit(work, nxt))
+        consumed += 1
+        return True
+
+    def harvest(fut) -> None:
+        nonlocal failed, last_session
+        row, err = fut.result()
+        if not row:
+            failed += 1
+            errors[err or "?"] += 1
+            return
+        rows.append(row)
+        ls = str(row.get("lastSession") or "")
+        if ls > last_session:
+            last_session = ls
+
+    try:
+        # حالت ۱: پنجرهٔ محافظه‌کارانه (هم‌زمانی محدود)
+        for _ in range(max(1, concurrency)):
+            if not submit_one():
+                break
+        while pending:
+            now = _time.monotonic()
+            # ترویج به حالت تهاجمی اگر پیشرفت کند است (در بودجهٔ کوتاه Vercel)
+            if (lazy_start is not None and not lazy_started and now >= lazy_start
+                    and len(rows) < max(8, min(len(symbols), limit) * 0.25)):
+                lazy_started = True
+                # پرکردن استخر تا سقف workers از همان فهرست باقی‌مانده
+                while len(pending) < workers and submit_one():
+                    pass
+            timeout_s = 0.4
+            if deadline is not None:
+                timeout_s = max(0.0, min(0.4, deadline - now))
+                if timeout_s <= 0:
+                    over_budget = True
+                    break
+            done, pending = wait(pending, timeout=timeout_s, return_when=FIRST_COMPLETED)
+            for fut in done:
+                harvest(fut)
+            for _ in range(len(done)):
+                if not submit_one():
+                    break
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    scanned = len(rows) + failed
+    as_of = ""
+    if len(last_session) == 8:
+        as_of = f"{last_session[:4]}/{last_session[4:6]}/{last_session[6:]}"
+    top_errors = ", ".join(f"{k}:{v}" for k, v in errors.most_common(4))
+    return {
+        "rows": rows, "ok": len(rows), "failed": failed,
+        "lastSession": last_session, "as_of": as_of,
+        "overBudget": over_budget, "scanned": scanned,
+        "attempted": consumed, "errors": top_errors,
+        "elapsedMs": int((_time.monotonic() - t_start) * 1000),
+        "aggressive": lazy_started,
     }
