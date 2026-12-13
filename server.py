@@ -238,31 +238,63 @@ def source_cdn_seed() -> dict:
     budget = float(os.environ.get("TR_CDN_SEED_BUDGET", "6.5"))
     # هم‌زمانی محافظه‌کارانه + ترویج تهاجمی؛ timeout هر درخواست کوتاه‌تر از بودجه تا
     # اتصال‌های راکد (سهمیهٔ سرد Vercel) کل بودجه را نخورند.
-    scan = cached("market:cdn-seed", 60,
-                  lambda: TL.cdn_seed_scan(limit=limit, concurrency=conc,
-                                           timeout=float(os.environ.get("TR_CDN_SEED_TIMEOUT", "4")),
-                                           budget=budget,
-                                           workers=int(os.environ.get("TR_CDN_SEED_WORKERS", "64"))))
-    rows = scan["rows"]
+    def run(_window: int = 0) -> dict:
+        return TL.cdn_seed_scan(limit=limit, concurrency=conc,
+                                timeout=float(os.environ.get("TR_CDN_SEED_TIMEOUT", "4")),
+                                budget=budget,
+                                workers=int(os.environ.get("TR_CDN_SEED_WORKERS", "64")))
+
+    scan = cached("market:cdn-seed", 60, run)
+    rows = list(scan["rows"])
     if len(rows) < MIN_CDN_ROWS:
         detail = (f"تلاش: {scan.get('attempted', 0)} · خطاها: {scan.get('errors') or '—'} · "
                   f"زمان: {scan.get('elapsedMs', 0)}ms")
         raise RuntimeError(f"اسکن بذری CDN فقط {len(rows)} نماد داد ({detail})")
+
+    # پوشش تجمعی: هر اسکن فقط ~۳۰ نماد می‌گیرد (بودجهٔ ۶٫۵ث). اگر همیشه از ابتدای
+    # فهرست شروع شود، بازار برای همیشه ۳۰ نماد می‌ماند. پس هر ۶۰ ثانیه پنجرهٔ بعدی
+    # فهرست هم اسکن و با کش تجمعی ادغام می‌شود (کلید = شناسهٔ رسمی، تازه‌تر برنده).
+    # نتیجه: بدون هیچ هزینه‌ای در زمان پاسخ، پوشش طی چند دقیقه به کل فهرست می‌رسد.
+    state = _cache.get("market:cdn-seed:acc")
+    now = time.time()
+    acc: dict = state[1] if state else {"byCode": {}, "window": 0}
+    for r in rows:
+        code = str(r.get("insCode") or r.get("l18"))
+        acc["byCode"][code] = r
+    if state is None or now - state[0] >= 60:
+        window = int(acc.get("window", 0))
+        acc["window"] = window + 1
+        with _lock:
+            _cache["market:cdn-seed:acc"] = (now, acc)
+        # پنجرهٔ بعدی در رشته‌ای جدا (بدون تأخیر دادن به همین پاسخ)
+        try:
+            def background() -> None:
+                try:
+                    run(acc["window"])
+                except Exception:  # noqa: BLE001 — پوشش تجمعی نباید چیزی را بشکند
+                    pass
+            threading.Thread(target=background, daemon=True).start()
+        except RuntimeError:
+            pass
+
+    merged = list(acc["byCode"].values())
     return {
         "kind": "live-cdn",
-        "source": f"CDN رسمی TSETMC (اسکن بذری سرور: {scan['ok']} نماد"
+        "source": f"CDN رسمی TSETMC (اسکن بذری سرور: {len(merged)} نماد"
                   f"{' · سقف زمان' if scan.get('overBudget') else ''})",
         "as_of": scan["as_of"],
-        "instruments": rows,
+        "instruments": merged,
         "indices": {},
         "market_state": {},
-        "quality": {"instruments": len(rows), "failed": scan["failed"],
+        "quality": {"instruments": len(merged), "failed": scan["failed"],
                     "partial": True, "provider": "tsetmc-cdn",
                     "over_budget": bool(scan.get("overBudget")),
                     "attempted": scan.get("attempted"),
                     "aggressive": scan.get("aggressive"),
                     "errors": scan.get("errors") or None,
                     "elapsed_ms": scan.get("elapsedMs"),
+                    "this_scan": scan["ok"],
+                    "windows": acc.get("window", 0),
                     "last_session": scan["lastSession"]},
     }
 

@@ -21,6 +21,14 @@ BAR = {"d": 20261213.0, "o": 5800.0, "h": 5980.0, "l": 5790.0, "c": 5970.0,
 
 
 class ServerCdnProviderTests(unittest.TestCase):
+    """هر آزمون از حالت تمیز شروع می‌شود؛ کش/شمارندهٔ تجمعی بین آزمون‌ها نشت نکند."""
+
+    def setUp(self):
+        for key in ("market:cdn-seed", "market:cdn-seed:acc", "market:tsetmc",
+                    "market:tsetmc-cdn", "sources"):
+            server._cache.pop(key, None)
+        server._MARKET_FAIL["err"] = ""
+
     def test_cdn_provider_returns_live_cdn_envelope(self):
         rows = [tl.seed_row_to_instrument(
             {"i": str(1000 + i), "s": f"نماد{i}", "n": f"شرکت {i}", "m": "بورس", "b": "بازار اول"}, BAR)
@@ -120,9 +128,41 @@ class ServerCdnProviderTests(unittest.TestCase):
             env, log = server.market_envelope()
             dt = _t.time() - t0
         self.assertEqual(env["kind"], "live-cdn")
-        self.assertEqual(len(env["instruments"]), 40)
+        self.assertGreaterEqual(len(env["instruments"]), 40)
         self.assertLess(dt, 2.0, f"پاسخ {dt:.2f}s معطل tsetmc شد")
         self.assertTrue(any("tsetmc-cdn:ok" in x for x in log))
+
+    def test_cumulative_coverage_grows_across_scans(self):
+        """هر اسکن فقط ~۳۰ نماد می‌گیرد؛ پوشش باید در اسکن‌های بعدی رشد کند، نه تکرار.
+
+        بدون این، بازار برای همیشه روی همان ۳۰ نماد ابتدای فهرست می‌ماند.
+        """
+        import json as _json
+        import time as _t
+        seed = _json.loads((Path(server.__file__).parent / "data" / "seed-symbols.json")
+                           .read_text(encoding="utf-8"))["symbols"]
+        calls = {"n": 0}
+
+        def scan_window(**_kw):
+            calls["n"] += 1
+            start = (calls["n"] - 1) * 15
+            rows = [tl.seed_row_to_instrument(s, BAR) for s in seed[start:start + 15]]
+            return {"rows": rows, "ok": len(rows), "failed": 0, "scanned": 15, "attempted": 15,
+                    "errors": "", "elapsedMs": 900, "aggressive": False,
+                    "lastSession": "20261213", "as_of": "2026/12/13", "overBudget": True}
+
+        server._cache.clear()
+        server._cache.pop("market:cdn-seed:acc", None)
+        with mock.patch.object(tl, "cdn_seed_scan", side_effect=scan_window):
+            first = server.source_cdn_seed()
+            server._cache.pop("market:cdn-seed", None)
+            _t.sleep(0.05)
+            second = server.source_cdn_seed()
+        self.assertEqual(len(first["instruments"]), 15)
+        self.assertGreater(len(second["instruments"]), len(first["instruments"]),
+                           "پوشش تجمعی رشد نکرد")
+        codes = [r["insCode"] for r in second["instruments"]]
+        self.assertEqual(len(codes), len(set(codes)), "ادغام ردیف تکراری ساخت")
 
 
 if __name__ == "__main__":

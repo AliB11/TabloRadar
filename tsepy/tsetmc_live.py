@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -595,8 +596,10 @@ def cdn_seed_scan(seed_path: Any = None, limit: int = 500, concurrency: int = 8,
     over_budget = False
     # نمونهٔ خطاها برای تشخیص میدانی: timeout / TLS / HTTP 429 / نبود معامله
     errors: Counter[str] = Counter()
+    _lock_scan = threading.Lock()
+    _jit = [7]
 
-    def work(sym: dict) -> tuple[dict | None, str]:
+    def _attempt(sym: dict) -> tuple[dict | None, str]:
         try:
             bar = cdn_last_daily(str(sym.get("i")), timeout)
             return seed_row_to_instrument(sym, bar), ""
@@ -610,6 +613,32 @@ def cdn_seed_scan(seed_path: Any = None, limit: int = 500, concurrency: int = 8,
             return None, "nobar"
         except (OSError, json.JSONDecodeError):
             return None, "io"
+
+    def work(sym: dict) -> tuple[dict | None, str]:
+        """یک نماد با تلاش مجدد کوتاه.
+
+        روی Vercel، CDN زیر بار هم‌زمانی Lambda خطای گذرای 502/429 و timeout می‌دهد
+        (نمونهٔ واقعی: «http502:9, nobar:2, timeout:1»). «nobar» قطعی است و تکرار
+        نمی‌شود؛ بقیه یک‌بار با تأخیر کوتاه تکرار می‌شوند تا ردیف واقعی از دست نرود.
+        """
+        row, err = _attempt(sym)
+        if row is not None or err == "nobar" or not _retryable(err):
+            return row, err
+        if deadline is not None and _time.monotonic() + 0.6 >= deadline:
+            return row, err
+        _time.sleep(0.25 + 0.35 * _retry_jitter())
+        row2, err2 = _attempt(sym)
+        return (row2, "") if row2 is not None else (None, err2 or err)
+
+    def _retryable(err: str) -> bool:
+        return err in ("timeout", "io", "urlerr") or err in ("http429", "http500", "http502",
+                                                             "http503", "http504")
+
+    def _retry_jitter() -> float:
+        # بدون random برای بازتولیدپذیری آزمون‌ها: پرش توزیع‌شده با شمارندهٔ نماد
+        with _lock_scan:
+            _jit[0] = (_jit[0] * 1103515245 + 12345) % 2147483648
+            return _jit[0] / 2147483648
 
     t_start = _time.monotonic()
     deadline = (t_start + budget) if budget and budget > 0 else None
