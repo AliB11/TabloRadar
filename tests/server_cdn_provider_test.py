@@ -95,6 +95,35 @@ class ServerCdnProviderTests(unittest.TestCase):
         self.assertLess(dt, 1.5, f"پاسخ {dt:.2f}s به تأخیر منبع مرده گره خورد")
         self.assertIn("tsetmc-cdn:ok", log)
 
+    def test_market_returns_cdn_without_waiting_for_unreachable_tsetmc(self):
+        """روی Vercel، tsetmc ۳۰+ثانیه معطل می‌ماند؛ /api/market باید بی‌او برگردد."""
+        import time as _t
+        from tsepy import tsetmc_live as tl2
+
+        rows = [tl2.seed_row_to_instrument(
+            {"i": str(4000 + i), "s": f"d{i}", "m": "بورس", "b": "بازار اول"}, BAR) for i in range(40)]
+        fake = {"rows": rows, "ok": 40, "failed": 0, "scanned": 40, "attempted": 41,
+                "errors": "", "elapsedMs": 900, "aggressive": True,
+                "lastSession": "20261213", "as_of": "2026/12/13", "overBudget": False}
+
+        def slow_tsetmc():
+            _t.sleep(3.0)
+            raise RuntimeError("TLS closed")
+
+        server._cache.pop("market:tsetmc-cdn", None)
+        server._cache.pop("market:tsetmc", None)
+        server._MARKET_FAIL["err"] = ""
+        with mock.patch.object(server, "PROVIDERS", (("tsetmc", slow_tsetmc),
+                                                    ("tsetmc-cdn", server.source_cdn_seed))), \
+             mock.patch.object(tl2, "cdn_seed_scan", return_value=fake):
+            t0 = _t.time()
+            env, log = server.market_envelope()
+            dt = _t.time() - t0
+        self.assertEqual(env["kind"], "live-cdn")
+        self.assertEqual(len(env["instruments"]), 40)
+        self.assertLess(dt, 2.0, f"پاسخ {dt:.2f}s معطل tsetmc شد")
+        self.assertTrue(any("tsetmc-cdn:ok" in x for x in log))
+
 
 if __name__ == "__main__":
     unittest.main()

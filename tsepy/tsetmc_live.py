@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -561,12 +562,20 @@ def seed_row_to_instrument(seed: dict, bar: dict) -> dict:
 
 
 def cdn_seed_scan(seed_path: Any = None, limit: int = 500, concurrency: int = 8,
-                  timeout: float = 12.0, budget: float = 0.0) -> dict:
+                  timeout: float = 12.0, budget: float = 0.0, workers: int = 64) -> dict:
     """اسکن بذری CDN برای محیطی که `old.tsetmc.com` در دسترس نیست (Vercel خارج ایران).
 
     نقشهٔ نماد↔شناسه از `data/seed-symbols.json` (نقشهٔ رسمی TSETMC) خوانده می‌شود؛ هیچ
     شناسه‌ای حدس زده نمی‌شود. قیمت/حجم/ارزش هر نماد از CDN رسمی — ۱۰۰٪ واقعی، پوشش جزئی.
+
+    پویش دوحالته است و بودجه (`budget`) در هر دو حال حاکم است:
+      ۱) اسکن «بی‌سقف» وقتی همهٔ CDN پاسخ می‌دهد (سریع، همان مسیر مطمئن پیشین)،
+      ۲) «تهاجمی» وقتی CDN کند/محدود شده: استخر بزرگ‌تر (`workers`) از روی فهرست،
+         پیش از پایان بودجه. اگر حالت ۱ کند باشد، در میانهٔ کار به حالت ۲ می‌پریم —
+         چون در Vercel سهمیهٔ اتصال سرد، نرخ هر درخواست را به چند ثانیه می‌رساند و
+         اسکن ۸-رشته‌ای فقط ۴ ردیف در ۶٫۵ ثانیه تحویل می‌داد.
     """
+    from collections import Counter
     from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
     from pathlib import Path
     import time as _time
@@ -577,64 +586,103 @@ def cdn_seed_scan(seed_path: Any = None, limit: int = 500, concurrency: int = 8,
     symbols = (seed.get("symbols") or [])[:limit]
     if len(symbols) < 50:
         raise RuntimeError(f"فایل بذری کوتاه است ({len(symbols)} نماد)")
+    if not symbols:
+        raise RuntimeError("فایل بذری خالی است")
 
     rows: list[dict] = []
     failed = 0
     last_session = ""
     over_budget = False
+    # نمونهٔ خطاها برای تشخیص میدانی: timeout / TLS / HTTP 429 / نبود معامله
+    errors: Counter[str] = Counter()
 
-    def work(sym: dict) -> dict | None:
+    def work(sym: dict) -> tuple[dict | None, str]:
         try:
             bar = cdn_last_daily(str(sym.get("i")), timeout)
-            return seed_row_to_instrument(sym, bar)
-        except (urllib.error.URLError, urllib.error.HTTPError, ValueError, OSError,
-                TimeoutError, json.JSONDecodeError):
-            return None
+            return seed_row_to_instrument(sym, bar), ""
+        except urllib.error.HTTPError as e:
+            return None, f"http{e.code}"
+        except urllib.error.URLError as e:
+            return None, "tls" if "SSL" in str(e.reason) else "urlerr"
+        except (TimeoutError, socket.timeout):
+            return None, "timeout"
+        except ValueError:
+            return None, "nobar"
+        except (OSError, json.JSONDecodeError):
+            return None, "io"
 
-    deadline = (_time.monotonic() + budget) if budget and budget > 0 else None
-    pool = ThreadPoolExecutor(max_workers=max(1, concurrency))
+    t_start = _time.monotonic()
+    deadline = (t_start + budget) if budget and budget > 0 else None
+    lazy_start = (t_start + min(2.0, budget * 0.4)) if deadline else None
+    lazy_started = False
+    pool = ThreadPoolExecutor(max_workers=max(1, workers))
+    pending: set = set()
+    it = iter(symbols)
+    consumed = 0
+
+    def submit_one() -> bool:
+        nonlocal consumed, over_budget
+        if deadline is not None and _time.monotonic() >= deadline:
+            over_budget = True
+            return False
+        nxt = next(it, None)
+        if nxt is None:
+            return False
+        pending.add(pool.submit(work, nxt))
+        consumed += 1
+        return True
+
+    def harvest(fut) -> None:
+        nonlocal failed, last_session
+        row, err = fut.result()
+        if not row:
+            failed += 1
+            errors[err or "?"] += 1
+            return
+        rows.append(row)
+        ls = str(row.get("lastSession") or "")
+        if ls > last_session:
+            last_session = ls
+
     try:
-        it = iter(symbols)
-        pending = set()
-        # پنجرهٔ لغزان: هم‌زمانی محدود، ولی به‌محض پایان بودجه هرچه رسیده برمی‌گردد.
+        # حالت ۱: پنجرهٔ محافظه‌کارانه (هم‌زمانی محدود)
         for _ in range(max(1, concurrency)):
-            nxt = next(it, None)
-            if nxt is None:
+            if not submit_one():
                 break
-            pending.add(pool.submit(work, nxt))
         while pending:
-            remaining = None
+            now = _time.monotonic()
+            # ترویج به حالت تهاجمی اگر پیشرفت کند است (در بودجهٔ کوتاه Vercel)
+            if (lazy_start is not None and not lazy_started and now >= lazy_start
+                    and len(rows) < max(8, min(len(symbols), limit) * 0.25)):
+                lazy_started = True
+                # پرکردن استخر تا سقف workers از همان فهرست باقی‌مانده
+                while len(pending) < workers and submit_one():
+                    pass
+            timeout_s = 0.4
             if deadline is not None:
-                remaining = deadline - _time.monotonic()
-                if remaining <= 0:
+                timeout_s = max(0.0, min(0.4, deadline - now))
+                if timeout_s <= 0:
                     over_budget = True
                     break
-            done, pending = wait(pending, timeout=min(remaining, 5.0) if remaining else 5.0,
-                                 return_when=FIRST_COMPLETED)
-            if deadline is not None and not done and not pending:
-                break
+            done, pending = wait(pending, timeout=timeout_s, return_when=FIRST_COMPLETED)
             for fut in done:
-                row = fut.result()
-                if not row:
-                    failed += 1
-                else:
-                    rows.append(row)
-                    ls = str(row.get("lastSession") or "")
-                    if ls > last_session:
-                        last_session = ls
-                nxt = next(it, None)
-                if nxt is not None and (deadline is None or _time.monotonic() < deadline):
-                    pending.add(pool.submit(work, nxt))
-                elif nxt is not None:
-                    over_budget = True
+                harvest(fut)
+            for _ in range(len(done)):
+                if not submit_one():
+                    break
     finally:
         pool.shutdown(wait=False, cancel_futures=True)
 
+    scanned = len(rows) + failed
     as_of = ""
     if len(last_session) == 8:
         as_of = f"{last_session[:4]}/{last_session[4:6]}/{last_session[6:]}"
+    top_errors = ", ".join(f"{k}:{v}" for k, v in errors.most_common(4))
     return {
         "rows": rows, "ok": len(rows), "failed": failed,
         "lastSession": last_session, "as_of": as_of,
-        "overBudget": over_budget, "scanned": len(rows) + failed,
+        "overBudget": over_budget, "scanned": scanned,
+        "attempted": consumed, "errors": top_errors,
+        "elapsedMs": int((_time.monotonic() - t_start) * 1000),
+        "aggressive": lazy_started,
     }

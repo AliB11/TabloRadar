@@ -236,13 +236,18 @@ def source_cdn_seed() -> dict:
     # بودجهٔ ۶٫۵ ثانیه: مرورگر فقط ۹ ثانیه روی /api/market صبر می‌کند؛ اسکن سرور باید
     # همیشه پیش از آن برگردد (وگرنه عملاً «هیچ منبعی» دیده می‌شد).
     budget = float(os.environ.get("TR_CDN_SEED_BUDGET", "6.5"))
+    # هم‌زمانی محافظه‌کارانه + ترویج تهاجمی؛ timeout هر درخواست کوتاه‌تر از بودجه تا
+    # اتصال‌های راکد (سهمیهٔ سرد Vercel) کل بودجه را نخورند.
     scan = cached("market:cdn-seed", 60,
-                  lambda: TL.cdn_seed_scan(limit=limit, concurrency=conc, timeout=min(8.0, budget),
-                                           budget=budget))
+                  lambda: TL.cdn_seed_scan(limit=limit, concurrency=conc,
+                                           timeout=float(os.environ.get("TR_CDN_SEED_TIMEOUT", "4")),
+                                           budget=budget,
+                                           workers=int(os.environ.get("TR_CDN_SEED_WORKERS", "64"))))
     rows = scan["rows"]
     if len(rows) < MIN_CDN_ROWS:
-        raise RuntimeError(
-            f"اسکن بذری CDN فقط {len(rows)} نماد داد (اسکن‌شده: {scan.get('scanned', 0)})")
+        detail = (f"تلاش: {scan.get('attempted', 0)} · خطاها: {scan.get('errors') or '—'} · "
+                  f"زمان: {scan.get('elapsedMs', 0)}ms")
+        raise RuntimeError(f"اسکن بذری CDN فقط {len(rows)} نماد داد ({detail})")
     return {
         "kind": "live-cdn",
         "source": f"CDN رسمی TSETMC (اسکن بذری سرور: {scan['ok']} نماد"
@@ -254,6 +259,10 @@ def source_cdn_seed() -> dict:
         "quality": {"instruments": len(rows), "failed": scan["failed"],
                     "partial": True, "provider": "tsetmc-cdn",
                     "over_budget": bool(scan.get("overBudget")),
+                    "attempted": scan.get("attempted"),
+                    "aggressive": scan.get("aggressive"),
+                    "errors": scan.get("errors") or None,
+                    "elapsed_ms": scan.get("elapsedMs"),
                     "last_session": scan["lastSession"]},
     }
 
@@ -273,7 +282,7 @@ PROVIDERS = (
 # شکست کلِ زنجیره موقتاً کش می‌شود تا تلاش‌های خودکار مرورگر (هر ۳۰ ثانیه)
 # هر بار همه منابع را با تایم‌اوت ۱۵ ثانیه‌ای از نو نکاوبند (ممکن است دقیقه‌ها طول بکشد).
 _MARKET_FAIL: dict[str, object] = {"t": 0.0, "err": ""}
-MARKET_FAIL_TTL = 20.0
+MARKET_FAIL_TTL = 8.0
 
 
 def _run_provider(name: str, fn) -> tuple[str, dict | None, str]:
@@ -328,6 +337,12 @@ def market_envelope() -> tuple[dict, list[str]]:
             return name, results[name]
         return None, None
 
+    def cached_env(name: str) -> dict | None:
+        hit = _cache.get(f"market:{name}")
+        if hit and (hit[1].get("kind") not in (None, "simulated")):
+            return hit[1]
+        return None
+
     name, env = first_ok()
     if env:
         with _lock:
@@ -335,7 +350,17 @@ def market_envelope() -> tuple[dict, list[str]]:
         return env, [f"{name}:ok"] + [f"{k}:{v}" for k, v in errors.items()]
 
     log = [f"{k}:{v}" for k, v in errors.items()]
-    for name, fn in slow:
+    # دستهٔ «شبکهٔ ایران» فقط وقتی سراغش می‌رویم که CDN هم چیزی نداده باشد؛ و از آن میان
+    # ترتیب بورس‌تریدر > tsetmc > ... است. `tsetmc` در Vercel قبلاً ۳۰ ثانیه از عمر
+    # تابع را می‌خورد و /api/market هرگز پیش از تایم‌اوت ۹ثانیه‌ای مرورگر برنمی‌گشت.
+    for name, fn in sorted(slow, key=lambda p: (p[0] != "bourse-trader", order.get(p[0], 99))):
+        if name == "tsetmc":
+            hit = cached_env(name)
+            if hit:
+                with _lock:
+                    _MARKET_FAIL["err"] = ""
+                return hit, log + [f"{name}:cached"]
+            continue
         try:
             env = cached(f"market:{name}", 180 if name == "bourse-trader" else 45, fn)
             if env.get("kind") == "simulated" or any(r.get("synthetic") for r in env.get("instruments", [])):
