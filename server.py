@@ -699,10 +699,10 @@ class Handler(SimpleHTTPRequestHandler):
             try:
                 body = http_get(url)
                 out.append({"target": name, "ok": True, "ms": int((time.time() - t0) * 1000),
-                            "bytes": len(body), "head": body[:80]})
+                            "bytes": len(body), "head": body[:60].encode("ascii", "replace").decode()})
             except Exception as e:  # noqa: BLE001
                 out.append({"target": name, "ok": False, "ms": int((time.time() - t0) * 1000),
-                            "error": f"{type(e).__name__}: {str(e)[:120]}"})
+                            "error": f"{type(e).__name__}: {str(e)[:100].encode('ascii', 'replace').decode()}"})
         # چند درخواست موازی CDN برای سنجش نرخ هم‌زمانی
         import concurrent.futures as cf
         def one(sym):
@@ -720,7 +720,18 @@ class Handler(SimpleHTTPRequestHandler):
         out.append({"target": "fanout", "n": len(seed), "ms": int((time.time() - t0) * 1000),
                     "ok": sum(1 for x in fan if x["ok"]), "detail": fan,
                     "inflight": "max_workers=" + str(len(seed))})
-        return self._json(200, {"diag": out, "ua": UA.get("User-Agent", "")[:40],
+        # اسکن واقعی با بودجهٔ کوتاه — همان چیزی که provider اجرا می‌کند
+        t0 = time.time()
+        try:
+            scan = TL.cdn_seed_scan(limit=int(os.environ.get("TR_DIAG_LIMIT", "40")),
+                                    concurrency=8, timeout=4.0, budget=5.0, workers=40)
+            scan_summary = {k: scan[k] for k in ("ok", "failed", "attempted", "scanned",
+                                                 "overBudget", "aggressive", "errors", "elapsedMs")}
+            scan_summary["wallMs"] = int((time.time() - t0) * 1000)
+        except Exception as e:  # noqa: BLE001
+            scan_summary = {"error": f"{type(e).__name__}: {str(e)[:120]}"}
+        return self._json(200, {"diag": out, "scan": scan_summary,
+                                "ua": UA.get("User-Agent", "")[:40],
                                 "env": sorted(k for k in os.environ if k.startswith("TR_"))})
 
 
